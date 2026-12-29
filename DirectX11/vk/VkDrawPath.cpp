@@ -7,6 +7,8 @@
 #include "VkTextureDHash.h"
 #include "../FrameCapture.h"
 #include "../desktop/Analysis.h"
+#include "../desktop/Commands.h"
+#include "../desktop/GpuFault.h"
 #include <format>
 
 #include <immintrin.h>
@@ -231,7 +233,7 @@ const UINT SCOPE_SRVS = 32;
 // buffers it only reads for its t0, t1 and so on likewise. That is where the
 // mods of the game this was written for expect what they look for.
 struct ShaderLayout {
-	mutable std::shared_ptr<struct SpirvShaderPlan> patch_plans[DX12_STAGE_PS + 1];
+	mutable std::shared_ptr<struct SpirvShaderPlan> patch_plans[DX12_STAGE_COUNT];
 	// ShaderOverride keys are module hashes and cannot distinguish entry points.
 	std::string single_entry;
 	std::shared_ptr<const std::vector<uint32_t>> code;
@@ -309,6 +311,7 @@ struct PipelineVariant {
 };
 
 struct Pipeline {
+	bool blended = false;
 	VkPipeline handle;
 	VkPipelineLayout pipeline_layout;
 	VkRenderPass render_pass;
@@ -350,6 +353,9 @@ static std::unordered_map<UINT64, ShaderLayout*> shader_layouts;
 struct ComputeShader {
 	UINT64 hash;
 	std::string entry;
+	VkPipelineLayout layout = VK_NULL_HANDLE;
+	VkPipeline variant = VK_NULL_HANDLE;
+	bool attempted = false;
 };
 static std::unordered_map<VkPipeline, ComputeShader> compute_pipelines;
 static std::unordered_map<VkPipeline, Pipeline*> pipelines;
@@ -370,7 +376,8 @@ static std::vector<SeenShader> seen_shaders;
 static std::unordered_map<UINT64, UINT> seen_stages;
 
 // The hashes of the [ShaderOverride] sections, as in dx12/DrawPath
-static std::unordered_set<UINT64> wanted_hashes, fix_hashes;
+static std::unordered_set<UINT64> wanted_hashes, fix_hashes, dispatch_hashes;
+static std::atomic<bool> has_dispatches;
 static SRWLOCK wanted_lock = SRWLOCK_INIT;
 static unsigned seen_override_generation;
 // With hunting enabled every draw is the engine's business
@@ -419,7 +426,7 @@ static void declare_as_d3d11(const SpirvInfo &info, ShaderLayout *layout)
 		declarations.signature(false, true, 0, 15, true);
 	for (const SpirvVarying &varying : in)
 		declarations.signature(false, stage == DX12_STAGE_PS, varying.location + (stage == DX12_STAGE_PS),
-			(1u << varying.components) - 1, false);
+			(1u << varying.components) - 1, false, varying.flat);
 	if (stage == DX12_STAGE_VS)
 		declarations.signature(true, false, 0, 15, true);
 	for (const SpirvVarying &varying : out)
@@ -540,7 +547,7 @@ static ShaderLayout* reflect_shader(const uint32_t *code, size_t bytes)
 	}
 	layout->declared = NULL;
 	layout->stage = stage;
-	if ((stage == DX12_STAGE_PS || stage == DX12_STAGE_VS) && info.entry_count == 1)
+	if (stage >= 0 && info.entry_count == 1)
 		layout->single_entry = std::move(info.entry);
 	declare_as_d3d11(info, layout);
 	return layout;
@@ -843,11 +850,23 @@ void VkModsComputePipeline(VkPipeline pipeline, const VkComputePipelineCreateInf
 {
 	AcquireSRWLockExclusive(&registry_lock);
 	const auto hash = stage_hash(&info->stage);
-	compute_pipelines[pipeline] = {hash, info->stage.pName ? info->stage.pName : ""};
+	auto &shader = compute_pipelines[pipeline];
+	shader = {hash, info->stage.pName ? info->stage.pName : ""};
+	if (!info->pNext && !info->stage.pNext && !info->stage.pSpecializationInfo && !info->flags && !info->stage.flags)
+		shader.layout = info->layout;
 	ReleaseSRWLockExclusive(&registry_lock);
 	if (ShaderRecords::enabled.load(std::memory_order_relaxed) && hash && info->stage.pName)
 		if (auto code = VkShaderCode(hash))
 			ShaderRecords::Observe(hash, *code, "cs", info->stage.pName);
+	if (hash) {
+		AcquireSRWLockExclusive(&registry_lock);
+		auto &stages = seen_stages[hash];
+		if (!(stages & (1u << DX12_STAGE_CS))) {
+			stages |= 1u << DX12_STAGE_CS;
+			seen_shaders.push_back({hash, DX12_STAGE_CS});
+		}
+		ReleaseSRWLockExclusive(&registry_lock);
+	}
 }
 
 static std::shared_ptr<BlendTargets> pipeline_targets(VkRenderPass pass);
@@ -944,6 +963,10 @@ void VkModsGraphicsPipeline(VkPipeline pipeline, const VkGraphicsPipelineCreateI
 	}
 	entry->can_modify = !descriptor_buffer;
 	entry->recipe = recipe;
+	if (recipe && recipe->info.pColorBlendState) {
+		auto *blend = recipe->info.pColorBlendState;
+		entry->blended = blend->attachmentCount && blend->pAttachments && blend->pAttachments[0].blendEnable;
+	}
 	memcpy(entry->shaders, shaders, sizeof(shaders));
 	memcpy(entry->layouts, layouts, sizeof(layouts));
 	for (stage = 0; stage < DX12_STAGE_COUNT; stage++)
@@ -1030,8 +1053,8 @@ void VkModsForgetPipeline(VkPipeline pipeline)
 		found->second->recipe.reset();
 		spare_pipelines.push_back(found->second);
 		pipelines.erase(found);
-	} else
-		compute_pipelines.erase(pipeline);
+	} else if (auto compute = compute_pipelines.extract(pipeline); compute && compute.mapped().variant)
+		dead_variants.push_back(compute.mapped().variant);
 	ReleaseSRWLockExclusive(&registry_lock);
 }
 
@@ -1045,6 +1068,9 @@ void VkModsRetirePipelineObject(VkObjectType type, uint64_t handle)
 	Dx12ShimLock();
 	AcquireSRWLockExclusive(&registry_lock);
 	if (type == VK_OBJECT_TYPE_PIPELINE_LAYOUT) {
+		for (auto &[pipeline, shader] : compute_pipelines)
+			if (shader.layout == (VkPipelineLayout)handle)
+				shader.layout = VK_NULL_HANDLE;
 		retired_layout_epochs[(VkPipelineLayout)handle]++;
 		has_retired_layouts = true;
 	}
@@ -1137,7 +1163,7 @@ static bool pipeline_wanted(Pipeline *pipeline)
 		for (stage = 0; stage < DX12_STAGE_COUNT; stage++)
 			wanted |= pipeline->shaders[stage] && wanted_hashes.count(pipeline->shaders[stage]);
 		if (!fix_hashes.empty())
-			for (int index : { DX12_STAGE_VS, DX12_STAGE_PS })
+			for (int index = 0; index < DX12_STAGE_CS; ++index)
 				if (fix_hashes.contains(pipeline->shaders[index]))
 					fixes |= 1u << index;
 		ReleaseSRWLockShared(&wanted_lock);
@@ -1383,12 +1409,13 @@ static void forget_dead_buffers()
 }
 
 // With memory_lock held. NULL if the game does not have the bytes mapped.
-static const BYTE* mapped_bytes(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize bytes)
+static const BYTE* mapped_bytes(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize bytes, bool require_read_only = false)
 {
 	VkDeviceSize start;
 
 	auto info = buffers.find(buffer);
-	if (info == buffers.end() || !info->second.memory || offset + bytes > info->second.size)
+	if (info == buffers.end() || !info->second.memory || offset > info->second.size || bytes > info->second.size - offset ||
+	    (require_read_only && (info->second.usage & ~GPU_READ_ONLY_USAGE)))
 		return NULL;
 
 	auto mapping = mappings.find(info->second.memory);
@@ -6108,6 +6135,7 @@ static const GameFormat game_formats[] = {
 };
 
 struct GameImage {
+	uint64_t capture_id;
 	VkImage handle;
 	bool transfer_source;
 	const GameFormat *format;
@@ -6131,9 +6159,14 @@ static SRWLOCK image_lock = SRWLOCK_INIT;
 static std::unordered_map<VkImage, std::unique_ptr<GameImage>> game_images;
 struct GameView {
 	VkImage image;
+	GameImage *source;
+	bool used;
 	UINT mip;
+	D3D11_SHADER_RESOURCE_VIEW_DESC desc;
+	Microsoft::WRL::ComPtr<ShimShaderResourceView> srv;
 };
-static std::unordered_map<VkImageView, GameView> game_views;
+static std::unordered_map<VkImageView, std::unique_ptr<GameView>> game_views;
+static std::vector<std::unique_ptr<GameView>> retired_views;
 // Draw scopes borrow these records under the bridge lock, even when the SRV
 // has yet to be created. Release retired records between draws.
 static std::vector<std::unique_ptr<GameImage>> retired_images;
@@ -6222,11 +6255,40 @@ void VkModsImageView(VkImageView view, const VkImageViewCreateInfo *info)
 {
 	AcquireSRWLockExclusive(&image_lock);
 	++resource_stamp((uintptr_t)view);
-	if (game_images.count(info->image)) {
+	auto found = game_images.find(info->image);
+	if (found != game_images.end()) {
 		images_changing();
-		game_views[view] = {info->image, info->subresourceRange.baseMipLevel};
+		auto &image = *found->second;
+		const auto &range = info->subresourceRange;
+		auto &record = game_views[view];
+		if (record && record->used)
+			retired_views.push_back(std::move(record));
+		record = std::make_unique<GameView>();
+		auto &entry = *record;
+		entry.source = &image;
+		entry.image = info->image;
+		entry.mip = range.baseMipLevel;
+		auto &desc = entry.desc;
+		const UINT levels = range.levelCount == VK_REMAINING_MIP_LEVELS ? image.mips - entry.mip : range.levelCount;
+		const UINT layers = range.layerCount == VK_REMAINING_ARRAY_LAYERS ? image.layers - range.baseArrayLayer : range.layerCount;
+		if (info->viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY || (info->viewType == VK_IMAGE_VIEW_TYPE_2D && image.layers > 1)) {
+			desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
+			desc.Texture2DArray = {entry.mip, levels, range.baseArrayLayer, layers};
+		} else if (info->viewType == VK_IMAGE_VIEW_TYPE_CUBE || info->viewType == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) {
+			if (info->viewType == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY || range.baseArrayLayer) {
+				desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBEARRAY;
+				desc.TextureCubeArray = {entry.mip, levels, range.baseArrayLayer, layers / 6};
+			} else {
+				desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURECUBE;
+				desc.TextureCube = {entry.mip, levels};
+			}
+		} else {
+			desc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+			desc.Texture2D = {entry.mip, levels};
+		}
 		for (const auto &format : game_formats)
 			if (format.vk == info->format) {
+				desc.Format = format.dxgi;
 				VkDHashViewCreated(view, *info, format.dxgi);
 				break;
 			}
@@ -6242,6 +6304,8 @@ void VkModsForgetImageView(VkImageView view)
 	if (found != game_views.end()) {
 		images_changing();
 		++resource_stamp((uintptr_t)view);
+		if (found->second->used)
+			retired_views.push_back(std::move(found->second));
 		game_views.erase(found);
 		images_changed();
 	}
@@ -6252,9 +6316,11 @@ void VkModsForgetImageView(VkImageView view)
 static void release_retired_images()
 {
 	std::vector<std::unique_ptr<GameImage>> gone;
+	decltype(retired_views) views;
 
 	AcquireSRWLockExclusive(&image_lock);
 	gone.swap(retired_images);
+	views.swap(retired_views);
 	ReleaseSRWLockExclusive(&image_lock);
 	for (const auto &image : gone) {
 		if (image->rtv)
@@ -6569,6 +6635,9 @@ struct BoundSets {
 
 struct CmdState : BoundSets {
 	VkCommandPool pool;
+	uint32_t recording, capture_pass;
+
+	uint64_t capture_boundary() const { return (uint64_t(recording) << 32) | capture_pass; }
 	std::shared_ptr<BoundSets> compute_sets;
 	VkRenderPassBeginInfo pass;
 	VkFramebuffer last_framebuffer;
@@ -6638,6 +6707,8 @@ static CmdState* cmd_state(VkCommandBuffer cmd)
 void VkModsBeginPass(VkCommandBuffer cmd, const VkRenderPassBeginInfo &info, VkSubpassContents contents)
 {
 	auto *state = cmd_state(cmd);
+	if (G->analyse_frame)
+		++state->capture_pass;
 	state->last_framebuffer = info.framebuffer;
 	state->restart_disabled = false;
 	auto &pass = state->pass;
@@ -6679,8 +6750,10 @@ void VkModsBeginCommands(VkCommandBuffer cmd)
 		forget_pending(state);
 		Dx12ShimUnlock();
 	}
+	const auto recording = state->recording + 1;
 	*state = {};
 	state->pool = pool;
+	state->recording = recording;
 	// What was recorded before and never submitted is not written
 	if (index_writes)
 		index_writes->clear();
@@ -6699,6 +6772,8 @@ static CmdState* known_cmd_state(VkCommandBuffer cmd)
 	return state;
 }
 
+static void pass_graphics(const CmdState &state, bool targets_only);
+
 void VkModsRecordDraws(VkCommandBuffer cmd, unsigned draws, bool indexed)
 {
 	auto *state = cmd_state(cmd);
@@ -6707,9 +6782,11 @@ void VkModsRecordDraws(VkCommandBuffer cmd, unsigned draws, bool indexed)
 		Dx12ShimLock();
 		DrawCallInfo call;
 		call.type = indexed ? DrawCall::DrawIndexedInstancedIndirect : DrawCall::DrawInstancedIndirect;
-		auto &session = FrameCapture::Begin("Vulkan", cmd, call, state->pipeline->shaders, false, state->pipeline->entries);
-		if (session.log)
-			fprintf(session.log, "       maximum draws=%u\n", draws);
+		if (auto *session = FrameCapture::RecordIssued("Vulkan", cmd, call, state->pipeline->shaders, state->pipeline->entries)) {
+			pass_graphics(*state, false);
+			if (session->log)
+				fprintf(session->log, "       maximum draws=%u\n", draws);
+		}
 		Dx12ShimUnlock();
 	}
 }
@@ -7100,22 +7177,9 @@ void VkModsSetBlendConstants(VkCommandBuffer cmd, const float constants[4])
 	state->blend_constants_unknown = false;
 }
 
-bool VkSkipDispatch(VkCommandBuffer cmd)
+bool VkDispatchWanted()
 {
-	if (!want_all)
-		return false;
-	VkPipeline pipeline = cmd_state(cmd)->compute_pipeline;
-	AcquireSRWLockShared(&registry_lock);
-	auto found = compute_pipelines.find(pipeline);
-	UINT64 hash = found == compute_pipelines.end() ? 0 : found->second.hash;
-	ReleaseSRWLockShared(&registry_lock);
-	if (!hash)
-		return false;
-	CriticalSectionGuard(&G->mCriticalSection);
-	if (G->hunting != HUNTING_MODE_ENABLED)
-		return false;
-	G->mVisitedComputeShaders.insert(hash);
-	return hash == G->mSelectedComputeShader && G->marking_mode == MarkingMode::SKIP;
+	return want_all || (draw_path_active && has_dispatches.load(std::memory_order_relaxed));
 }
 
 void VkModsBindVertexBuffers(VkCommandBuffer cmd, uint32_t first, uint32_t count, const VkBuffer *buffers, const VkDeviceSize *offsets)
@@ -7518,11 +7582,10 @@ static std::vector<InputElement> input_elements(const ShimInputLayout *layout)
 }
 
 // The vertex input for the elements, if any, and the strides, if those are
-// given, and the vertex shader, the pixel shader and the layout, if a shader
-// is
+// given, and any replacement shaders and their layout.
 static VkPipeline make_variant(const PipelineRecipe *recipe, const std::vector<InputElement> *elements, const UINT *strides,
 		const BlendOverride *blend,
-		VkShaderModule vertex = VK_NULL_HANDLE, VkShaderModule fragment = VK_NULL_HANDLE, VkPipelineLayout layout = VK_NULL_HANDLE, bool pink = false,
+		std::span<const VkShaderModule> modules, VkPipelineLayout layout, bool pink,
 		VkResult *result = nullptr, bool clean = false)
 {
 	if (result)
@@ -7592,13 +7655,13 @@ static VkPipeline make_variant(const PipelineRecipe *recipe, const std::vector<I
 		info.pVertexInputState = &input;
 	}
 
-	if (vertex || fragment) {
-		bool vertex_replaced = !vertex, fragment_replaced = !fragment;
+	if (!modules.empty()) {
+		size_t remaining = std::ranges::count_if(modules, [](auto module) { return !!module; });
 
 		stages.assign(info.pStages, info.pStages + info.stageCount);
 		for (VkPipelineShaderStageCreateInfo &stage : stages) {
-			VkShaderModule module = stage.stage == VK_SHADER_STAGE_VERTEX_BIT ? vertex
-				: stage.stage == VK_SHADER_STAGE_FRAGMENT_BIT ? fragment : VK_NULL_HANDLE;
+			const auto index = stage_of(stage.stage);
+			VkShaderModule module = index >= 0 && size_t(index) < modules.size() ? modules[index] : VK_NULL_HANDLE;
 
 			if (!module)
 				continue;
@@ -7611,9 +7674,9 @@ static VkPipeline make_variant(const PipelineRecipe *recipe, const std::vector<I
 				stage.pName = "main";
 				stage.pSpecializationInfo = nullptr;
 			}
-			(stage.stage == VK_SHADER_STAGE_VERTEX_BIT ? vertex_replaced : fragment_replaced) = true;
+			--remaining;
 		}
-		if (!vertex_replaced || !fragment_replaced)
+		if (remaining)
 			return VK_NULL_HANDLE;
 		info.pStages = stages.data();
 		info.layout = layout;
@@ -7672,8 +7735,10 @@ static PipelineVariant pipeline_variant(Pipeline *pipeline, const ShimInputLayou
 		if (api.CreateShaderModule(mods_device, &info, nullptr, &fragment) != VK_SUCCESS)
 			return {};
 	}
+	VkShaderModule modules[DX12_STAGE_CS]{};
+	modules[DX12_STAGE_PS] = fragment;
 	made.pipeline = make_variant(recipe.get(), layout ? &elements : NULL, changed_input ? strides : nullptr, blend,
-		VK_NULL_HANDLE, fragment, recipe->info.layout, pink);
+		fragment ? std::span<const VkShaderModule>(modules) : std::span<const VkShaderModule>{}, recipe->info.layout, pink);
 	if (fragment)
 		api.DestroyShaderModule(mods_device, fragment, nullptr);
 	stats.variants_made++;
@@ -8229,7 +8294,7 @@ struct Scope {
 	MaterialMaps material_maps;
 	UINT original_formats_asked;
 	DXGI_FORMAT original_formats[SCOPE_SRVS];
-	GameImage *original_images[SCOPE_SRVS];
+	GameView *original_views[SCOPE_SRVS];
 	// One of those could not be shown. What a mod makes of nothing is not
 	// worth drawing.
 	bool srv_missing;
@@ -8497,7 +8562,8 @@ ID3D11InputLayout* VkScopeGameLayout()
 
 // The buffer the draw has at a binding. If the game has not been seen to set
 // one there, why not.
-static const char* bound_buffer(const SpirvBinding *slot, SetBuffer *bound, const BoundSets *capture = nullptr)
+static const char* bound_buffer(const SpirvBinding *slot, SetBuffer *bound, const BoundSets *capture = nullptr,
+		int64_t *dynamic = nullptr)
 {
 	const auto *game = capture ? capture : &scope->state;
 	const SetBinding *binding = NULL;
@@ -8523,8 +8589,11 @@ static const char* bound_buffer(const SpirvBinding *slot, SetBuffer *bound, cons
 			why = "the binding was not seen being written";
 		else if (binding->dynamic && binding->first_dynamic >= game->dynamic_count[slot->set])
 			why = "the offset its descriptor set was bound with is not known";
-		else if (binding->dynamic)
+		else if (binding->dynamic) {
+			if (dynamic)
+				*dynamic = game->dynamic[slot->set][binding->first_dynamic];
 			bound->offset += game->dynamic[slot->set][binding->first_dynamic];
+		}
 	}
 	ReleaseSRWLockShared(&descriptor_lock);
 	return why;
@@ -8592,9 +8661,9 @@ ID3D11Buffer* VkScopeConstantBuffer(int stage, UINT slot)
 	return scope->cbs[stage][slot];
 }
 
-bool VkScopeReadPixelConstant(UINT slot, UINT offset, void *data, UINT bytes)
+bool VkScopeReadConstant(int stage, UINT slot, UINT offset, void *data, UINT bytes, bool require_read_only)
 {
-	const auto *shader = scope ? scope->state.pipeline->layouts[DX12_STAGE_PS] : nullptr;
+	const auto *shader = scope ? scope->state.pipeline->layouts[stage] : nullptr;
 	if (!shader || slot >= shader->cbs.size())
 		return false;
 	const auto &block = shader->cbs[slot];
@@ -8603,7 +8672,7 @@ bool VkScopeReadPixelConstant(UINT slot, UINT offset, void *data, UINT bytes)
 	    bound.range < offset + bytes || bound.offset > UINT64_MAX - (offset + bytes))
 		return false;
 	AcquireSRWLockShared(&memory_lock);
-	const BYTE *mapped = mapped_bytes(bound.buffer, bound.offset + offset, bytes);
+	const BYTE *mapped = mapped_bytes(bound.buffer, bound.offset + offset, bytes, require_read_only);
 	if (mapped)
 		memcpy(data, mapped, bytes);
 	ReleaseSRWLockShared(&memory_lock);
@@ -8636,7 +8705,7 @@ struct ShownTexture {
 	VkImageView view;
 	unsigned view_stamp, image_stamp;
 	const std::atomic_uint *image_generation;
-	GameImage *image;
+	GameView *record;
 };
 static ShownTexture shown_textures[1024];
 
@@ -8651,18 +8720,30 @@ static bool shown_texture_current(const ShownTexture &memo, VkImageView view)
 		&& (!memo.image_generation || memo.image_stamp == memo.image_generation->load(std::memory_order_acquire));
 }
 
-static GameImage* find_game_image(ShownTexture *memo, VkImageView bound)
+static GameView* original_texture(VkImageView bound)
 {
+	if (!bound)
+		return nullptr;
+	auto *memo = shown_texture_slot(bound);
+	if (shown_texture_current(*memo, bound))
+		return memo->record;
+
+	AcquireSRWLockExclusive(&image_lock);
 	*memo = { bound, resource_stamp((uintptr_t)bound).load(std::memory_order_relaxed) };
 	auto view = game_views.find(bound);
-	if (view == game_views.end())
-		return nullptr;
-	memo->image_generation = &resource_stamp((uintptr_t)view->second.image);
-	memo->image_stamp = memo->image_generation->load(std::memory_order_relaxed);
-	auto image = game_images.find(view->second.image);
-	if (image != game_images.end())
-		memo->image = image->second.get();
-	return memo->image;
+	if (view != game_views.end()) {
+		auto &record = *view->second;
+		memo->image_generation = &resource_stamp((uintptr_t)record.image);
+		memo->image_stamp = memo->image_generation->load(std::memory_order_relaxed);
+		auto image = game_images.find(record.image);
+		if (image != game_images.end() && image->second.get() == record.source) {
+			record.source->used_by_format = true;
+			record.used = true;
+			memo->record = &record;
+		}
+	}
+	ReleaseSRWLockExclusive(&image_lock);
+	return memo->record;
 }
 
 // With the bridge and image locks held, publish metadata for texture matching.
@@ -8694,8 +8775,8 @@ static void publish_game_texture(GameImage *image)
 			image->srv->v.format = desc.Format;
 			image->srv->mDesc = {};
 			image->srv->mDesc.Format = desc.Format;
-			image->srv->mDesc.ViewDimension = image->cube ? D3D11_SRV_DIMENSION_TEXTURECUBE
-				: image->layers > 1 ? D3D11_SRV_DIMENSION_TEXTURE2DARRAY : D3D11_SRV_DIMENSION_TEXTURE2D;
+			image->srv->mDesc.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+			image->srv->mDesc.Texture2D.MipLevels = image->mips;
 		}
 		image->object->mDesc = desc;
 		image->object->r.desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -8736,23 +8817,35 @@ static ID3D11ShaderResourceView* shown_texture(GameImage *image)
 
 static GameImage *game_image(VkImageView bound)
 {
-	if (!bound)
-		return NULL;
-	ShownTexture *remembered = shown_texture_slot(bound);
-	if (shown_texture_current(*remembered, bound))
-		return remembered->image;
+	auto *view = original_texture(bound);
+	return view ? view->source : nullptr;
+}
 
-	AcquireSRWLockExclusive(&image_lock);
-	GameImage *image = find_game_image(remembered, bound);
-	if (image)
-		publish_game_texture(image);
-	ReleaseSRWLockExclusive(&image_lock);
-	return image;
+static ID3D11ShaderResourceView *shown_texture(GameView *view)
+{
+	if (!view)
+		return nullptr;
+	auto *image = view->source;
+	auto *original = shown_texture(image);
+	const auto &desc = view->desc;
+	if (!original || (desc.Format == image->format->dxgi && desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2D &&
+	    !desc.Texture2D.MostDetailedMip && desc.Texture2D.MipLevels == image->mips))
+		return original;
+	if (!view->srv) {
+		view->srv.Attach(new ShimShaderResourceView());
+		view->srv->v.heap_type = image->srv->v.heap_type;
+		view->srv->v.resource11 = image->object;
+		image->object->AddRef();
+		view->srv->v.resource = &image->object->r;
+		view->srv->v.format = desc.Format;
+		view->srv->mDesc = desc;
+	}
+	return view->srv.Get();
 }
 
 static ID3D11ShaderResourceView *shown_texture(VkImageView bound)
 {
-	return shown_texture(game_image(bound));
+	return shown_texture(original_texture(bound));
 }
 
 static GameImage *scope_attachment(UINT slot, bool depth)
@@ -8851,21 +8944,6 @@ bool VkScopeTextureDHash(ID3D11View *view, UINT preferred, bool rehash, TextureH
 	return VkDHashQuery(binding, VK_NULL_HANDLE, VK_NULL_HANDLE, 0, preferred, rehash, query);
 }
 
-static GameImage* original_texture(VkImageView bound)
-{
-	if (!bound)
-		return NULL;
-	ShownTexture *remembered = shown_texture_slot(bound);
-	if (!shown_texture_current(*remembered, bound)) {
-		AcquireSRWLockExclusive(&image_lock);
-		GameImage *image = find_game_image(remembered, bound);
-		if (image)
-			image->used_by_format = true;
-		ReleaseSRWLockExclusive(&image_lock);
-	}
-	return remembered->image;
-}
-
 MaterialMaps *VkScopeMaterialMaps(const ShaderBindings &bindings)
 {
 	if (!scope || G->track_texture_subresources || scope->state.pipeline->layouts[DX12_STAGE_PS] == nullptr ||
@@ -8887,7 +8965,7 @@ DXGI_FORMAT VkScopeOriginalPixelFormat(UINT slot)
 		return scope->original_formats[slot];
 
 	DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-	GameImage *image = NULL;
+	GameView *original = nullptr;
 	if (scope->srvs_asked[DX12_STAGE_PS] & bit) {
 		auto view = static_cast<ShimShaderResourceView*>(scope->srvs[DX12_STAGE_PS][slot]);
 		if (view)
@@ -8900,13 +8978,13 @@ DXGI_FORMAT VkScopeOriginalPixelFormat(UINT slot)
 		if (shader && slot < shader->views.size()) {
 			const SpirvBinding &view = shader->views[slot];
 			if (view.kind == SPIRV_TEXTURE || view.kind == SPIRV_TEXTURE_SAMPLER) {
-				image = original_texture(game_texture_view(&view));
-				if (image)
-					format = image->format->dxgi;
+				original = original_texture(game_texture_view(&view));
+				if (original)
+					format = original->desc.Format;
 			}
 		}
 	}
-	scope->original_images[slot] = image;
+	scope->original_views[slot] = original;
 	scope->original_formats[slot] = format;
 	scope->original_formats_asked |= bit;
 	return format;
@@ -8957,9 +9035,9 @@ void VkScopePrefetchShaderResources(int stage, UINT slots, bool formats_only)
 
 	if (formats_only) {
 		for (UINT pending = textures; _BitScanForward(&slot, pending); pending &= pending - 1) {
-			auto *image = original_texture(images[slot]);
-			scope->original_images[slot] = image;
-			scope->original_formats[slot] = image ? image->format->dxgi : DXGI_FORMAT_UNKNOWN;
+			auto *view = original_texture(images[slot]);
+			scope->original_views[slot] = view;
+			scope->original_formats[slot] = view ? view->desc.Format : DXGI_FORMAT_UNKNOWN;
 		}
 		scope->original_formats_asked |= textures;
 		return;
@@ -8967,7 +9045,7 @@ void VkScopePrefetchShaderResources(int stage, UINT slots, bool formats_only)
 	UINT published = 0;
 	for (UINT pending = textures; _BitScanForward(&slot, pending); pending &= pending - 1) {
 		scope->srvs[stage][slot] = (known & (1u << slot))
-			? shown_texture(scope->original_images[slot]) : shown_texture(images[slot]);
+			? shown_texture(scope->original_views[slot]) : shown_texture(images[slot]);
 		if (scope->srvs[stage][slot])
 			published |= 1u << slot;
 	}
@@ -9014,7 +9092,7 @@ ID3D11ShaderResourceView* VkScopeShaderResource(int stage, UINT slot)
 				return scope->srvs[stage][slot];
 			}
 			scope->srvs[stage][slot] = (scope->original_formats_asked & (1u << slot))
-				? shown_texture(scope->original_images[slot]) : shown_texture(game_texture_view(view));
+				? shown_texture(scope->original_views[slot]) : shown_texture(game_texture_view(view));
 			stats.textures_shown += !!scope->srvs[stage][slot];
 		}
 		return scope->srvs[stage][slot];
@@ -9945,8 +10023,10 @@ static bool record_mod_draws()
 				api.CmdDrawIndexed(scope->cmd, draw.count, draw.instances, draw.start, draw.base_vertex, draw.start_instance);
 			else
 				api.CmdDraw(scope->cmd, draw.count, draw.instances, draw.start, draw.start_instance);
-			if (G->analyse_frame)
+			if (G->analyse_frame) {
 				FrameCapture::Begin("Vulkan", scope->cmd, draw.call_info(batch.indexed), game->pipeline->shaders, true, game->pipeline->entries);
+				pass_graphics(*game, true);
+			}
 		}
 		first = end;
 	}
@@ -10015,7 +10095,7 @@ static void describe_game_view(const SpirvBinding *slot, VkImageView bound, char
 		return;
 	AcquireSRWLockShared(&image_lock);
 	auto image_view = game_views.find(bound);
-	auto found = image_view != game_views.end() ? game_images.find(image_view->second.image) : game_images.end();
+	auto found = image_view != game_views.end() ? game_images.find(image_view->second->image) : game_images.end();
 	// An image without a hash by its handle, which the notes of its uploads
 	// name, and a hash not of the top level by the level it is of
 	if (found != game_images.end() && !found->second->hashed) {
@@ -10156,12 +10236,13 @@ enum MaterialFormatFrom { MATERIAL_FORMAT_BOUND, MATERIAL_FORMAT_BEFORE, MATERIA
 static int material_format(ShaderLayout *shader, UINT v, MaterialFormatFrom *from)
 {
 	DXGI_FORMAT format = VkScopeOriginalPixelFormat(v);
-	const GameImage *image = v < SCOPE_SRVS ? scope->original_images[v] : NULL;
+	const GameView *view = v < SCOPE_SRVS ? scope->original_views[v] : nullptr;
+	const GameImage *image = view ? view->source : nullptr;
 	bool stand_in;
 
 	// Asked for as a texture before its format: the image is not kept then
 	if (!image && format != DXGI_FORMAT_UNKNOWN && v < shader->views.size())
-		image = original_texture(game_texture_view(&shader->views[v]));
+		image = game_image(game_texture_view(&shader->views[v]));
 	stand_in = format == DXGI_FORMAT_UNKNOWN
 		|| (image && image->width <= MATERIAL_STAND_IN_SIDE && image->height <= MATERIAL_STAND_IN_SIDE);
 	if (shader->material_formats.size() < shader->views.size())
@@ -10702,7 +10783,7 @@ struct SpirvShaderPlan {
 	std::shared_ptr<const ShaderRecords::Replacement> fix;
 };
 
-static struct {
+static struct SpirvPatchState {
 	bool any;
 	// What all of the sections declare, in the order of their bindings, and
 	// the stages of the sections that declare each
@@ -10791,7 +10872,7 @@ struct PatchJob {
 	// Or to make a pipeline with the patched shaders there are, of what this
 	// was made of. The vertex input as for a variant, if it is not the
 	// game's.
-	std::shared_ptr<PatchedShader> vertex, fragment;
+	std::array<std::shared_ptr<PatchedShader>, DX12_STAGE_CS> programs;
 	UINT patched;
 	Pipeline *pipeline;
 	std::shared_ptr<PipelineRecipe> recipe;
@@ -10864,7 +10945,7 @@ static void retry_shader(PatchJob &job)
 
 static void patch_shader_job(PatchJob &job)
 {
-	const char *kind = job.stage == DX12_STAGE_VS ? "vertex" : "pixel";
+	const char *kind = dx12_stage_names[job.stage];
 	SpirvPatchOutcome outcome;
 	SpirvPatched patched;
 	std::string why;
@@ -11037,8 +11118,8 @@ static void patch_shader_job(PatchJob &job)
 
 static void patch_pipeline_job(PatchJob &job)
 {
-	const std::shared_ptr<PatchedShader> *shaders[] = { &job.vertex, &job.fragment };
-	VkShaderModule modules[ARRAYSIZE(shaders)] = {};
+	const auto &fragment = job.programs[DX12_STAGE_PS];
+	VkShaderModule modules[DX12_STAGE_CS]{};
 	VkPipeline made = VK_NULL_HANDLE;
 	bool alive, placed = false, ready = true, retry = false;
 	VkResult result = VK_ERROR_FEATURE_NOT_PRESENT;
@@ -11052,19 +11133,19 @@ static void patch_pipeline_job(PatchJob &job)
 	ReleaseSRWLockShared(&registry_lock);
 	// The shader jobs precede their variant on the same FIFO. A non-match
 	// leaves the actual stage combination for the next draw to select.
-	for (auto shader : shaders)
-		if (*shader && (*shader)->state != PATCH_READY)
+	for (const auto &shader : job.programs)
+		if (shader && shader->state != PATCH_READY)
 			retry = true;
-	if (alive && !retry && job.fragment && !fragment_stores &&
-	    std::ranges::contains(job.fragment->patched.declarations, SpirvDeclarationKind::RAW_UAV_WRITE, &SpirvDeclaration::kind))
+	if (alive && !retry && fragment && !fragment_stores &&
+	    std::ranges::contains(fragment->patched.declarations, SpirvDeclarationKind::RAW_UAV_WRITE, &SpirvDeclaration::kind))
 		ready = false;
-	for (i = 0; alive && !retry && ready && i < ARRAYSIZE(shaders); i++) {
+	for (i = 0; alive && !retry && ready && i < job.programs.size(); i++) {
 		VkShaderModuleCreateInfo info = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
 		std::vector<uint32_t> code;
 
-		if (!*shaders[i])
+		if (!job.programs[i])
 			continue;
-		code = SpirvPatchedCode((*shaders[i])->patched, job.set);
+		code = SpirvPatchedCode(job.programs[i]->patched, job.set);
 		info.codeSize = code.size() * sizeof(uint32_t);
 		info.pCode = code.data();
 		result = api.CreateShaderModule(mods_device, &info, NULL, &modules[i]);
@@ -11075,7 +11156,7 @@ static void patch_pipeline_job(PatchJob &job)
 	if (alive && !retry && ready) {
 		operation = "Vulkan.PSO";
 		made = make_variant(job.recipe.get(), job.has_elements ? &job.elements : NULL, job.vertex_input ? job.strides : NULL,
-			job.blend.get(), modules[0], modules[1], job.layout, false, &result, job.clean);
+			job.blend.get(), modules, job.layout, false, &result, job.clean);
 	}
 	for (VkShaderModule module : modules) {
 		if (module)
@@ -11090,7 +11171,7 @@ static void patch_pipeline_job(PatchJob &job)
 		InterlockedIncrement(made ? &patch_pipelines_made : &patch_pipelines_failed);
 	if (!made && !retry)
 		VkDumpNote("*** ShaderRegex: no pipeline could be made with the patched %s shader %016llx\n",
-			job.vertex ? "vertex" : "pixel", job.hash);
+			dx12_stage_names[job.stage], job.hash);
 
 	unsigned attempt = 1;
 	uint64_t due = 0;
@@ -11099,7 +11180,7 @@ static void patch_pipeline_job(PatchJob &job)
 		auto &variants = job.pipeline->variants;
 
 		for (auto variant = variants.begin(); variant != variants.end(); variant++) {
-			if (variant->patched == job.patched && variant->original_layout == (job.set == UINT_MAX) && variant->materials == (job.fragment ? job.fragment->materials : MaterialSlots{})
+			if (variant->patched == job.patched && variant->original_layout == (job.set == UINT_MAX) && variant->materials == (fragment ? fragment->materials : MaterialSlots{})
 			    && variant->pending && variant->generation == job.generation && variant->layout == job.layout_id && variant->blend == job.blend
 			    && !memcmp(variant->strides, job.strides, sizeof(variant->strides))) {
 				if (retry) {
@@ -11129,7 +11210,7 @@ static void patch_pipeline_job(PatchJob &job)
 		retire_object(VK_OBJECT_TYPE_PIPELINE, (uint64_t)made);
 	ReleaseSRWLockExclusive(&registry_lock);
 	if (placed && (RenderTrace::enabled() || ShaderStats::enabled))
-		RenderTrace::shader({operation, job.recovery->frame.load(), job.hash, (job.vertex ? job.vertex : job.fragment)->identity,
+		RenderTrace::shader({operation, job.recovery->frame.load(), job.hash, job.programs[job.stage]->identity,
 			UINT64(job.layout), result, attempt, due, job.recovery->pending()});
 	// Until here, for the device not to go before what was made of it is
 	// where forgetting the device finds it
@@ -11496,11 +11577,11 @@ static VkPipeline patched_variant(Pipeline *pipeline, const ModDrawBatch *draw, 
 
 	job.generation = generation;
 	job.recovery = shader_recovery;
-	job.hash = pipeline->shaders[patched & 1u << DX12_STAGE_VS ? DX12_STAGE_VS : DX12_STAGE_PS];
-	if (patched & 1u << DX12_STAGE_VS)
-		job.vertex = shaders[DX12_STAGE_VS];
-	if (patched & 1u << DX12_STAGE_PS)
-		job.fragment = shaders[DX12_STAGE_PS];
+	job.stage = std::countr_zero(patched);
+	job.hash = pipeline->shaders[job.stage];
+	for (size_t i = 0; i < job.programs.size(); ++i)
+		if (patched & (1u << i))
+			job.programs[i] = shaders[i];
 	job.patched = patched;
 	job.pipeline = pipeline;
 	job.recipe = recipe;
@@ -11693,6 +11774,11 @@ static void retire_patching(bool reuse = false)
 	});
 	ReleaseSRWLockExclusive(&patch_lock);
 	AcquireSRWLockExclusive(&registry_lock);
+	for (auto &[pipeline, shader] : compute_pipelines) {
+		if (shader.variant)
+			retire_object(VK_OBJECT_TYPE_PIPELINE, (uint64_t)std::exchange(shader.variant, VK_NULL_HANDLE));
+		shader.attempted = false;
+	}
 	for (auto &[hash, layout] : shader_layouts)
 		for (auto &plan : layout->patch_plans)
 			plan.reset();
@@ -11822,7 +11908,7 @@ static void patching_reloaded()
 	patching.ini_params = false;
 	patching.load_alpha = {};
 	VkConvertShaderRegexGroups();
-	for (int stage : patch_stages)
+	for (int stage = 0; stage < DX12_STAGE_COUNT; ++stage)
 		patching.rules[stage] = std::make_shared<const SpirvPatchCandidates>(SpirvStageGroups(dx12_stage_names[stage]));
 	std::vector<const ShaderRegexGroup*> spirv_groups;
 	for (const ShaderRegexGroups *groups : { &shader_regex_groups, &vk_converted_regex_groups }) {
@@ -12470,7 +12556,7 @@ static void submit_early()
 	since = now;
 }
 
-static std::shared_ptr<CaptureReadback> capture_buffer(VkCommandBuffer cmd, SetBuffer source)
+static std::shared_ptr<CaptureReadback> capture_buffer(VkCommandBuffer cmd, SetBuffer source, uint64_t *bytes = nullptr)
 {
 	AcquireSRWLockShared(&memory_lock);
 	auto it = buffers.find(source.buffer);
@@ -12480,6 +12566,8 @@ static std::shared_ptr<CaptureReadback> capture_buffer(VkCommandBuffer cmd, SetB
 	if (source.offset >= size)
 		return {};
 	size = (std::min)(size - source.offset, source.range);
+	if (bytes)
+		*bytes = size;
 	VkBuffer dst;
 	VkBufferCopy region{source.offset, 0, size};
 	auto data = VkCaptureStorage(cmd, size, dst, region.dstOffset);
@@ -12498,7 +12586,7 @@ static void capture_image(FrameCapture &session, VkCommandBuffer cmd, GameImage 
 	if (view) {
 		AcquireSRWLockShared(&image_lock);
 		auto it = game_views.find(view);
-		mip = it != game_views.end() && it->second.image == image->handle ? it->second.mip : UINT_MAX;
+		mip = it != game_views.end() && it->second->image == image->handle ? it->second->mip : UINT_MAX;
 		ReleaseSRWLockShared(&image_lock);
 		if (mip >= image->mips)
 			return session.Missing(name, "image view unavailable");
@@ -12610,6 +12698,20 @@ void VkScopeDump(FrameCapture &session, ID3D11Resource *resource, const std::wst
 	});
 }
 
+static SetImage capture_bound_image(const BoundSets &state, const SpirvBinding &view)
+{
+	SetImage bound{};
+	AcquireSRWLockShared(&descriptor_lock);
+	auto *set = view.set < MAX_SETS ? find_set(state.sets[view.set]) : nullptr;
+	if (set && view.binding < set->layout->bindings.size()) {
+		auto &binding = set->layout->bindings[view.binding];
+		if (binding.image && binding.count == 1 && !binding.update_after_bind)
+			bound = set->images[binding.first_image];
+	}
+	ReleaseSRWLockShared(&descriptor_lock);
+	return bound;
+}
+
 static void capture_stage(FrameCapture &session, VkCommandBuffer cmd, const BoundSets &state,
 		const ShaderLayout &shader, int stage)
 {
@@ -12624,7 +12726,8 @@ static void capture_stage(FrameCapture &session, VkCommandBuffer cmd, const Boun
 				if (!(session.options & Options::FMT_BUF_MASK))
 					continue;
 				SetBuffer source{};
-				if (auto why = bound_buffer(&view, &source, &state)) {
+				int64_t dynamic = -1;
+				if (auto why = bound_buffer(&view, &source, &state, &dynamic)) {
 					session.Missing(session.Name(name), why);
 					continue;
 				}
@@ -12633,18 +12736,20 @@ static void capture_stage(FrameCapture &session, VkCommandBuffer cmd, const Boun
 				bool constant = view.kind == SPIRV_UBO;
 				if (constant && view.bytes)
 					source.range = (std::min)(source.range, VkDeviceSize(view.bytes));
-				session.Buffer(session.Name(name), {constant ? Kind::Constant : Kind::Resource, i, view.stride},
-					capture_buffer(cmd, source));
-			} else {
-				SetImage bound{};
-				AcquireSRWLockShared(&descriptor_lock);
-				auto *set = view.set < MAX_SETS ? find_set(state.sets[view.set]) : nullptr;
-				if (set && view.binding < set->layout->bindings.size()) {
-					auto &binding = set->layout->bindings[view.binding];
-					if (binding.image && binding.count == 1 && !binding.update_after_bind)
-						bound = set->images[binding.first_image];
+				uint64_t bytes = 0;
+				auto data = capture_buffer(cmd, source, &bytes);
+				if (auto *batch = DesktopAnalysis::Bindings()) {
+					DesktopAnalysis::BufferBinding row{session.frame, session.number,
+						std::string(dx12_stage_names[stage]) + "-" + (constant ? "cb" : *type == L'u' ? "u" : "t") + std::to_string(i),
+						constant ? "cb" : "ssbo", bytes, 0, source.offset, constant ? 16u : view.stride};
+					row.space = view.set;
+					row.binding = view.binding;
+					row.dynamic_offset = dynamic;
+					batch->Add(std::move(row));
 				}
-				ReleaseSRWLockShared(&descriptor_lock);
+				session.Buffer(session.Name(name), {constant ? Kind::Constant : Kind::Resource, i, view.stride}, std::move(data));
+			} else {
+				auto bound = capture_bound_image(state, view);
 				if (bound.view)
 					capture_image(session, cmd, game_image(bound.view), bound.layout, name, bound.view);
 				else
@@ -12658,6 +12763,98 @@ static void capture_stage(FrameCapture &session, VkCommandBuffer cmd, const Boun
 		bindings(shader.views, L"t");
 	if (session.options & Options::DUMP_RT)
 		bindings(shader.outputs, L"u");
+}
+
+static void pass_buffer(DesktopAnalysis::PassDraw &draw, std::string slot, const SetBuffer &source)
+{
+	AcquireSRWLockShared(&memory_lock);
+	auto found = buffers.find(source.buffer);
+	Buffer buffer = found != buffers.end() ? found->second : Buffer{};
+	ReleaseSRWLockShared(&memory_lock);
+	if (source.offset >= buffer.size) {
+		draw.partial = true;
+		return;
+	}
+	draw.Buffer(std::move(slot), buffer.serial, source.offset, (std::min)(source.range, buffer.size - source.offset));
+}
+
+static void pass_image(DesktopAnalysis::PassDraw &draw, std::string slot, VkImageView view)
+{
+	auto *record = original_texture(view);
+	if (!record || record->mip >= 32) {
+		draw.partial = true;
+		return;
+	}
+	const auto &desc = record->desc;
+	UINT layer = 0;
+	if (desc.ViewDimension == D3D11_SRV_DIMENSION_TEXTURE2DARRAY && desc.Texture2DArray.ArraySize == 1)
+		layer = desc.Texture2DArray.FirstArraySlice;
+	else if (desc.ViewDimension != D3D11_SRV_DIMENSION_TEXTURE2D) {
+		draw.partial = true;
+		return;
+	}
+	auto &image = *record->source;
+	static uint64_t next_image = 0;
+	if (!image.capture_id)
+		image.capture_id = ++next_image;
+	draw.views.push_back({std::move(slot), image.capture_id, (std::max)(1u, image.width >> record->mip),
+		(std::max)(1u, image.height >> record->mip), UINT(desc.Format), 1, record->mip, layer});
+}
+
+static void pass_stage(DesktopAnalysis::PassDraw &draw, const BoundSets &state, const ShaderLayout &shader, int stage)
+{
+	for (auto slots : {&shader.views, &shader.outputs}) {
+		for (size_t i = 0; i < slots->size(); ++i) {
+			auto &view = (*slots)[i];
+			auto slot = std::string(dx12_stage_names[stage]) + (slots == &shader.views ? "-t" : "-u") + std::to_string(i);
+			if (view.kind == SPIRV_SSBO) {
+				SetBuffer source{};
+				if (!bound_buffer(&view, &source, &state))
+					pass_buffer(draw, slot, source);
+				else
+					draw.partial = true;
+			} else if (view.kind != SPIRV_UBO)
+				pass_image(draw, slot, capture_bound_image(state, view).view);
+		}
+	}
+}
+
+static void pass_graphics(const CmdState &state, bool targets_only)
+{
+	auto *passes = DesktopAnalysis::Passes();
+	auto *row = passes ? passes->Current() : nullptr;
+	if (!row)
+		return;
+	auto &draw = *row;
+	draw.partial = targets_only;
+	draw.blended = state.pipeline->blended;
+	draw.boundary = state.capture_boundary();
+	auto pass = render_passes.find(state.pass.renderPass);
+	auto fb = framebuffers.find(state.pass.framebuffer);
+	if (pass == render_passes.end() || fb == framebuffers.end())
+		draw.partial = true;
+	else {
+		auto target = [&](std::string slot, UINT index) {
+			if (index == VK_ATTACHMENT_UNUSED) return;
+			if (index < fb->second.size())
+				pass_image(draw, std::move(slot), fb->second[index]);
+			else
+				draw.partial = true;
+		};
+		const auto &layout = pass->second;
+		for (size_t i = 0; i < layout.colors.size(); ++i)
+			target("o" + std::to_string(i), layout.colors[i].attachment);
+		if (layout.depth)
+			target("oD", layout.depth->attachment);
+	}
+	if (targets_only)
+		return;
+	for (UINT i = 0; i < MAX_VBS; ++i)
+		if ((state.pipeline->vbs & state.vbs_bound & (1u << i)) && state.vbs[i])
+			pass_buffer(draw, "vb" + std::to_string(i), {state.vbs[i], state.vb_offsets[i], VK_WHOLE_SIZE});
+	for (int stage = 0; stage < DX12_STAGE_CS; ++stage)
+		if (auto *shader = state.pipeline->layouts[stage])
+			pass_stage(draw, state, *shader, stage);
 }
 
 void VkCaptureDispatch(VkCommandBuffer cmd, UINT x, UINT y, UINT z, bool indirect)
@@ -12678,21 +12875,36 @@ void VkCaptureDispatch(VkCommandBuffer cmd, UINT x, UINT y, UINT z, bool indirec
 	auto *shader = layout == shader_layouts.end() ? nullptr : layout->second;
 	ReleaseSRWLockShared(&registry_lock);
 	DrawCallInfo call(indirect ? DrawCall::DispatchIndirect : DrawCall::Dispatch, 0, 0, 0, 0, 0, 0, nullptr, 0, x, y, z);
-	auto &session = FrameCapture::Begin("Vulkan", cmd, call, shaders, false, entries);
+	auto *session = FrameCapture::RecordIssued("Vulkan", cmd, call, shaders, entries);
+	if (!session) {
+		Dx12ShimUnlock();
+		return;
+	}
+	if (auto *passes = DesktopAnalysis::Passes()) {
+		if (auto *draw = passes->Current()) {
+			draw->boundary = state.capture_boundary();
+			if (shader && state.compute_sets) {
+				draw->partial = false;
+				pass_stage(*draw, *state.compute_sets, *shader, DX12_STAGE_CS);
+			}
+		}
+	}
 	if (shader && state.compute_sets) {
-		capture_transfers(cmd, [&] { capture_stage(session, cmd, *state.compute_sets, *shader, DX12_STAGE_CS); });
+		capture_transfers(cmd, [&] { capture_stage(*session, cmd, *state.compute_sets, *shader, DX12_STAGE_CS); });
 	}
 	Dx12ShimUnlock();
 }
 
-static void capture_draw(DrawCallInfo &call)
+static void capture_draw(DrawCallInfo call)
 {
+	call.skip = false;
 	using Options = FrameAnalysisOptions;
 	using Kind = CapturedBuffer::Kind;
 	auto cmd = scope->cmd;
 	const auto &state = scope->state;
 	auto *pipeline = state.pipeline;
 	auto &session = FrameCapture::Begin("Vulkan", cmd, call, pipeline->shaders, false, pipeline->entries);
+	pass_graphics(state, false);
 	if (G->analyse_fingerprints && session.log) {
 		auto *shader = pipeline->layouts[DX12_STAGE_PS];
 		for (UINT slot = 0; shader && slot < shader->views.size(); ++slot) {
@@ -12728,10 +12940,17 @@ static void capture_draw(DrawCallInfo &call)
 		std::vector<D3D11_INPUT_ELEMENT_DESC> elements;
 		if ((options & Options::DUMP_VB) && !VkScopeInputElements(&elements))
 			elements.clear();
+		auto *batch = DesktopAnalysis::Bindings();
+		auto layout = batch ? batch->Layout(elements) : 0;
 		session.Mesh(call, pipeline->vbs & state.vbs_bound, primitive, elements, [&](const CapturedBuffer &desc) {
-			if (desc.kind == Kind::Index)
-				return capture_buffer(cmd, {state.ib, state.ib_offset, VK_WHOLE_SIZE});
-			return capture_buffer(cmd, {state.vbs[desc.slot], state.vb_offsets[desc.slot], VK_WHOLE_SIZE});
+			bool ib = desc.kind == Kind::Index;
+			auto offset = ib ? state.ib_offset : state.vb_offsets[desc.slot];
+			uint64_t bytes = 0;
+			auto data = capture_buffer(cmd, {ib ? state.ib : state.vbs[desc.slot], offset, VK_WHOLE_SIZE}, &bytes);
+			if (batch)
+				batch->Add({session.frame, session.number, ib ? "ib" : "vb" + std::to_string(desc.slot), ib ? "ib" : "vb",
+					bytes, 0, offset, desc.stride, ib ? 0 : layout, unsigned(desc.format), unsigned(primitive)});
+			return data;
 		});
 		for (int stage = 0; stage < DX12_STAGE_CS; ++stage)
 			if (auto *shader = pipeline->layouts[stage])
@@ -12748,11 +12967,107 @@ static void capture_draw(DrawCallInfo &call)
 	});
 }
 
+static VkPipeline compute_variant(VkPipeline pipeline, UINT64 hash)
+{
+	AcquireSRWLockShared(&registry_lock);
+	auto found = compute_pipelines.find(pipeline);
+	if (found == compute_pipelines.end() || found->second.hash != hash) {
+		ReleaseSRWLockShared(&registry_lock);
+		return VK_NULL_HANDLE;
+	}
+	const auto &cached = found->second;
+	if (cached.attempted || !cached.layout) {
+		auto variant = cached.variant;
+		ReleaseSRWLockShared(&registry_lock);
+		return variant;
+	}
+	const auto shader = cached;
+	const auto source = shader_layouts.find(hash);
+	const auto *layout = source == shader_layouts.end() ? nullptr : source->second;
+	ReleaseSRWLockShared(&registry_lock);
+	if (!layout || layout->single_entry != shader.entry)
+		return VK_NULL_HANDLE;
+	auto program = patched_shader(shader.hash, DX12_STAGE_CS, shader.entry, layout, {});
+	if (!program || program->state != PATCH_READY || !program->whole)
+		return VK_NULL_HANDLE;
+	VkShaderModuleCreateInfo module{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+	module.codeSize = program->patched.code.size() * sizeof(uint32_t);
+	module.pCode = program->patched.code.data();
+	VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+	info.layout = shader.layout;
+	info.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+	info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+	info.stage.pName = shader.entry.c_str();
+	VkPipeline made = VK_NULL_HANDLE;
+	if (api.CreateShaderModule(mods_device, &module, nullptr, &info.stage.module) == VK_SUCCESS) {
+		if (api.CreateComputePipelines(mods_device, VK_NULL_HANDLE, 1, &info, nullptr, &made) != VK_SUCCESS)
+			made = VK_NULL_HANDLE;
+		api.DestroyShaderModule(mods_device, info.stage.module, nullptr);
+	}
+	AcquireSRWLockExclusive(&registry_lock);
+	found = compute_pipelines.find(pipeline);
+	if (found != compute_pipelines.end() && found->second.hash == hash && found->second.layout == shader.layout) {
+		found->second.attempted = true;
+		found->second.variant = made;
+	} else if (made) {
+		dead_variants.push_back(std::exchange(made, VK_NULL_HANDLE));
+	}
+	ReleaseSRWLockExclusive(&registry_lock);
+	return made;
+}
+
+bool VkModsDispatch(VkCommandBuffer cmd, UINT x, UINT y, UINT z, bool indirect, const std::function<void()> &issue)
+{
+	const auto pipeline = cmd_state(cmd)->compute_pipeline;
+	AcquireSRWLockShared(&registry_lock);
+	auto found = compute_pipelines.find(pipeline);
+	UINT64 hash = found == compute_pipelines.end() ? 0 : found->second.hash;
+	ReleaseSRWLockShared(&registry_lock);
+	if (!hash)
+		return false;
+	if (want_all) {
+		CriticalSectionGuard(&G->mCriticalSection);
+		if (G->hunting == HUNTING_MODE_ENABLED) {
+			G->mVisitedComputeShaders.insert(hash);
+			if (hash == G->mSelectedComputeShader && G->marking_mode == MarkingMode::SKIP)
+				return true;
+		}
+	}
+	AcquireSRWLockShared(&wanted_lock);
+	const bool wanted = dispatch_hashes.contains(hash);
+	ReleaseSRWLockShared(&wanted_lock);
+	if (!wanted)
+		return false;
+
+	Dx12ShimLock();
+	if (!vk_mods_active || !dx12_shim || dx12_mods_disabled || !G->fix_enabled || Dx12InDrawScope() ||
+			!dispatch_hashes.contains(hash)) {
+		Dx12ShimUnlock();
+		return false;
+	}
+	Dx12OpenForeignScope();
+	DispatchContext context = indirect ? DispatchContext(nullptr, 0) : DispatchContext(x, y, z);
+	if (dx12_shim->hacker_context->Dx12BeforeDispatch(&context, hash)) {
+		auto variant = fix_hashes.contains(hash) ? compute_variant(pipeline, hash) : VK_NULL_HANDLE;
+		if (variant)
+			api.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, variant);
+		issue();
+		if (variant)
+			api.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+		if (G->analyse_frame)
+			VkCaptureDispatch(cmd, x, y, z, indirect);
+	}
+	dx12_shim->hacker_context->Dx12AfterDispatch(&context);
+	Dx12CloseForeignScope();
+	Dx12ShimUnlock();
+	return true;
+}
+
 static VkPipeline fixed_pipeline(Pipeline *pipeline)
 {
-	std::shared_ptr<PatchedShader> shaders[DX12_STAGE_PS + 1];
+	std::shared_ptr<PatchedShader> shaders[DX12_STAGE_CS];
 	UINT stages = 0;
-	for (int stage : patch_stages) {
+	for (int stage = 0; stage < DX12_STAGE_CS; ++stage) {
 		if (!(pipeline->fix_stages & (1u << stage)) || !pipeline->layouts[stage])
 			continue;
 		auto &program = shaders[stage];
@@ -12885,6 +13200,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 		: DrawContext(DrawCall::DrawInstanced, count, 0, instances, first, 0, first_instance, NULL, 0);
 
 	mod_draws_before = stats.mod_draws;
+	DesktopAnalysis::CommandScope trace(G->analyse_frame);
 	perf_before = __rdtsc();
 	dx12_shim->hacker_context->Dx12BeforeDraw(c, opened.state.pipeline->shaders, hunting_only);
 	dx12_perf.before_draw_ticks += __rdtsc() - perf_before;
@@ -12951,11 +13267,15 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 		reads_shim(VkShimDrawValue());
 	if (!game_drawn && opened.mod_draws_failed)
 		draw_game();
-	else if (!game_drawn && G->analyse_frame)
+	else if (!game_drawn && G->analyse_frame) {
 		FrameCapture::Begin("Vulkan", cmd, c.call_info, opened.state.pipeline->shaders, false, opened.state.pipeline->entries);
+		pass_graphics(opened.state, true);
+	}
 	const bool idle_draw = game_drawn && stats.mod_draws == mod_draws_before;
 	stats.idle_draws += idle_draw;
 	dx12_perf.idle_draws += idle_draw;
+	if (G->analyse_frame && DesktopAnalysis::commands)
+		DesktopAnalysis::commands->Outcome(opened.mod_draws_failed ? "fallback" : game_drawn ? "issued" : "skipped");
 
 	if (set_checkpoint && (recorded_pre_draws || recorded_remaining_draws)) {
 		Checkpoint *point = checkpoint(cmd, "past the draws of mods and the game's draw they were for");
@@ -12968,6 +13288,7 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 
 	scope = NULL;
 	opened.constant_copy = {};
+	trace.Finish();
 	Dx12CloseForeignScope();
 
 	if (timed) {
@@ -13002,14 +13323,14 @@ static void link_shader_regex()
 	auto link = [](const SeenShader &shader, const ShaderLayout *layout, std::span<const std::wstring> matches) {
 		const auto *stage = dx12_stage_names[shader.stage];
 		std::string selected;
-		const bool multi = layout && layout->single_entry.empty() &&
-			(shader.stage == DX12_STAGE_VS || shader.stage == DX12_STAGE_PS);
+		const bool multi = layout && layout->single_entry.empty();
 		if (multi && ShaderRecords::enabled.load(std::memory_order_relaxed)) {
 			if (const auto *record = ShaderRecords::Find(shader.hash, stage); record && record->features.resources_known)
 				selected = entry_declarations(*layout, shader.stage, record->features);
 		}
 		if (link_shader_regex_groups(stage, shader.hash, layout ? &layout->declarations : nullptr,
-			    nullptr, matches, multi ? &selected : nullptr).classified)
+			    nullptr, matches, multi ? &selected : nullptr,
+			    !multi && layout && layout->code ? std::span(*layout->code) : std::span<const uint32_t>{}).classified)
 			matched_shaders++;
 	};
 	// The worker publishes names with the validated module. Only the shim
@@ -13063,13 +13384,26 @@ static void refresh_wanted()
 	AcquireSRWLockExclusive(&wanted_lock);
 	wanted_hashes.clear();
 	fix_hashes.clear();
+	dispatch_hashes.clear();
 	if (ShaderRecords::fixes)
 		for (auto hash : ShaderRecords::FixHashes()) {
 			fix_hashes.insert(hash);
 			wanted_hashes.insert(hash);
+			if (ShaderRecords::Find(hash, "cs"))
+				dispatch_hashes.insert(hash);
 		}
-	for (const auto &entry : G->mShaderOverrideMap)
-		wanted_hashes.insert(entry.first);
+	const auto fingerprint = [](const auto &command) {
+		auto *link = dynamic_cast<RunLinkedCommandList *>(command.get());
+		return link && link->source != RunLinkedCommandList::Source::ShaderRegex;
+	};
+	const bool enabled = ShaderRecords::enabled.load(std::memory_order_relaxed);
+	for (const auto &[hash, rule] : G->mShaderOverrideMap) {
+		wanted_hashes.insert(hash);
+		if (enabled && (std::ranges::any_of(rule.command_list.commands, fingerprint) ||
+				std::ranges::any_of(rule.post_command_list.commands, fingerprint)) && ShaderRecords::Find(hash, "cs"))
+			dispatch_hashes.insert(hash);
+	}
+	has_dispatches.store(!dispatch_hashes.empty(), std::memory_order_relaxed);
 	ReleaseSRWLockExclusive(&wanted_lock);
 	InterlockedIncrement(&wanted_generation);
 }
@@ -13279,7 +13613,7 @@ VkResult VkModsSignalOverlay(VkQueue queue, VkFramebuffer framebuffer, const VkP
 	if (queue_families.contains(queue) && fb != framebuffers.end() && fb->second.size() == 1) {
 		AcquireSRWLockShared(&image_lock);
 		auto view = game_views.find(fb->second[0]);
-		VkImage image = view != game_views.end() ? view->second.image : VK_NULL_HANDLE;
+		VkImage image = view != game_views.end() ? view->second->image : VK_NULL_HANDLE;
 		ReleaseSRWLockShared(&image_lock);
 		if (image)
 			result = VkShimSignalOverlay(api, mods_device, queue, present, image, signal);
@@ -13659,6 +13993,7 @@ void VkModsDeviceLost(VkQueue queue)
 	Dx12EventNote("*** The Vulkan device of the game is lost");
 	draw_path_active = false;
 
+	DesktopGpuFault fault(L"vk");
 	Dx12ShimLock();
 	if (shader_recovery)
 		shader_recovery->lost = true;

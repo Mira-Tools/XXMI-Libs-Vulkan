@@ -59,10 +59,23 @@ public:
 	// Counts the times the list was reset, to tell one recording of it
 	// from the next
 	UINT mResets;
+	UINT mCapturePass = 0;
 
 	Dx12CmdState mState;
 	Dx12RayRecording mRays;
 	std::vector<SkinObservation> mSkinObservations;
+	struct SkinCheck {
+		size_t observation;
+		Dx12Ray::Range source;
+		UINT hash;
+		std::optional<Dx12RayRecording::CacheDispatch> cache;
+
+		void Resolve(SkinObservation &write, ID3D12CommandQueue *queue) const;
+	};
+	std::vector<SkinCheck> mSkinChecks;
+	ID3D12Resource *mSkinPredicates = nullptr;
+	UINT64 *mSkinPredicateData = nullptr;
+	UINT mSkinPredicateCount = 0;
 
 	// What mods had this list use, see Dx12ShimPin. Kept until the list is
 	// reset: a closed list may be executed more than once.
@@ -73,6 +86,19 @@ public:
 	Dx12DescriptorSpan *mLastDescriptorSpan = nullptr;
 	// Pinned backing resources that may have been implicitly promoted for reads.
 	std::unordered_set<ID3D12Resource*> mShimReads;
+	// Both native resources are pinned by the copy until Reset. Only a
+	// non-null source denotes a snapshot still valid in this recording.
+	struct DepthCopy {
+		ID3D12Resource *source, *destination;
+		UINT64 serial, version;
+
+		void Invalidate(ID3D12Resource *resource)
+		{
+			if (source == resource)
+				source = nullptr;
+		}
+	} mDepthCopy{};
+	void CheckDepthWrite();
 	// Whether the list has been executed since it was last reset
 	bool mExecuted;
 	// The value of the shim's fence that says what the mods had done for

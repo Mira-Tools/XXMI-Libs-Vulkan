@@ -8,6 +8,8 @@
 
 namespace ShaderFingerprint {
 namespace {
+constexpr std::string_view family_prefix = "sff1-";
+
 bool number(std::string_view field, std::optional<uint32_t> &out)
 {
 	uint32_t value;
@@ -21,11 +23,11 @@ bool number(std::string_view field, std::optional<uint32_t> &out)
 
 std::string FamilyToken(std::span<const std::string> tokens)
 {
-	std::string result = "sff1-";
+	std::string result(family_prefix);
 	for (const auto &token : tokens) {
-		if (!token.starts_with("sfp1-"))
+		if (!token.starts_with(TokenPrefix))
 			return {};
-		result.append(token, 5);
+		result.append(token, TokenPrefix.size());
 		result += '.';
 	}
 	return result + std::format("{:016x}", fnv_64_buf(result.data(), result.size()));
@@ -44,17 +46,17 @@ std::optional<Selector> ParseSelector(std::span<const std::string> tokens, std::
 	if (tokens.empty() || tokens.size() > 64)
 		return {};
 	std::vector<std::string> family;
-	if (tokens.front().starts_with("sff1-")) {
+	if (tokens.front().starts_with(family_prefix)) {
 		if (rule.mode != Mode::Family || tokens.size() != 1 || tokens.front().size() > 64 * MaxTokenChars + 21)
 			return {};
 		const auto &token = tokens.front();
 		const auto end = token.rfind('.');
 		if (end == std::string::npos || token.size() - end != 17)
 			return {};
-		for (auto part : std::string_view(token).substr(5, end - 5) | std::views::split('.')) {
-			if (family.size() == 64 || part.empty() || part.size() > MaxTokenChars - 5)
+		for (auto part : std::string_view(token).substr(family_prefix.size(), end - family_prefix.size()) | std::views::split('.')) {
+			if (family.size() == 64 || part.empty() || part.size() > MaxTokenChars - TokenPrefix.size())
 				return {};
-			family.emplace_back("sfp1-").append(part.begin(), part.end());
+			family.emplace_back(TokenPrefix).append(part.begin(), part.end());
 		}
 		if (family.empty() || FamilyToken(family) != token)
 			return {};
@@ -63,6 +65,8 @@ std::optional<Selector> ParseSelector(std::span<const std::string> tokens, std::
 	std::vector<std::string_view> unique(tokens.begin(), tokens.end());
 	std::ranges::sort(unique);
 	unique.erase(std::ranges::unique(unique).begin(), unique.end());
+	// The first reference defines the logical slots for map_resources.
+	std::iter_swap(unique.begin(), std::ranges::find(unique, tokens.front()));
 	for (auto token : unique) {
 		auto reference = ParseToken(token);
 		if (!reference || (!rule.references.empty() && rule.references.front().stage != reference->stage))
@@ -128,8 +132,13 @@ Rules::Rules(std::vector<Selector> input) : selectors(std::move(input))
 {
 	for (size_t id = 0; id < selectors.size(); ++id) {
 		auto &rule = selectors[id];
-		for (auto &ref : rule.references)
+		for (auto &ref : rule.references) {
 			by_layout.emplace(ref.layout, id);
+			if (ref.common)
+				by_common.emplace(ref.common, id);
+			if (ref.semantic_key)
+				by_semantic.emplace(ref.semantic_key, id);
+		}
 		if (rule.hash)
 			by_hash.emplace(*rule.hash, id);
 	}
@@ -139,6 +148,10 @@ std::vector<size_t> Rules::match(const Record &record, const Fingerprint &target
 {
 	std::vector<size_t> ids;
 	for (auto [i, end] = by_layout.equal_range(target.layout); i != end; ++i)
+		ids.push_back(i->second);
+	for (auto [i, end] = by_common.equal_range(target.common); i != end; ++i)
+		ids.push_back(i->second);
+	for (auto [i, end] = by_semantic.equal_range(target.semantic_key); i != end; ++i)
 		ids.push_back(i->second);
 	for (auto [i, end] = by_hash.equal_range(record.hash); i != end; ++i)
 		ids.push_back(i->second);

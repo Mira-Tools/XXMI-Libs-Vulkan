@@ -7,6 +7,7 @@
 struct SpirvVarying {
 	uint32_t location;
 	uint32_t components;
+	bool flat = false;
 	enum Scalar : uint8_t { Unknown, Float, Signed, Unsigned };
 };
 
@@ -15,7 +16,9 @@ struct SpirvEntryVarying : SpirvVarying {
 	uint32_t index = 0;
 	Scalar scalar = Unknown;
 	uint32_t builtin = UINT32_MAX;
-	bool flat = false, no_perspective = false, centroid = false, sample = false;
+	uint32_t array_count = 0, member_count = 0;
+	bool patch = false;
+	bool no_perspective = false, centroid = false, sample = false;
 };
 
 struct SpirvArray {

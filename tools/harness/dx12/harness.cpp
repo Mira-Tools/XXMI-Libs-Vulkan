@@ -30,6 +30,7 @@
 //   sync=N      signal the test runner before frame N and wait for input
 //   min-ms=MS   keep drawing for at least MS milliseconds
 //   key=VK         a key press the shim sees at frame keyframe
+//   webui          exercise the test DLL's WebUI endpoint around generated presents
 //   preload=file.dll  loads that DLL from the harness's folder before
 //                  d3d11.dll, as a program injected before the DLL is
 //                  (check.sh reshade)
@@ -263,7 +264,9 @@ static const UINT TEST_A = 30, TEST_B = 31, TEST_C = 32, TEST_CONTROL = 33, TEST
 // a texture without its top level. Mods/test.ini skips the draws with the
 // first, and with match_lower_mip_textures those with the second.
 static bool lowmip_test, bc5_fixture, bc_color_fixture, bc6h_fixture, refresh_fixture, overwrite_fixture, partial_fixture, copy_fixture, tiled_fixture, region_copy;
-static bool split_fixture, placed_fixture, alias_fixture, unrelated_alias, late_top;
+static bool split_fixture, placed_fixture, reserved_fixture, alias_fixture, unrelated_alias, late_top;
+enum class TileTest { None, Stream, Copy, Alias, SharedHeap };
+static TileTest tile_test;
 static bool array_copy;
 static ID3D12Resource *alias_pair[2];
 static bool clamp_fixture, streamed_fixture, other_mip_fixture, rt_fixture, uav_fixture, uav_mip_fixture, between_draws_fixture;
@@ -568,6 +571,7 @@ static bool early_depth;
 static bool material_uv, material_dynamic, material_repeat, material_scaled, material_guard, material_predicate, material_combined, material_prior, material_matrix, material_unnormalized, material_unit, material_limits, material_dither, material_offset;
 static unsigned material_translation;
 static unsigned material_product;
+static unsigned material_transfer;
 static int material_dot;
 static int material_view;
 static int material_outputs;
@@ -1139,6 +1143,10 @@ static void draw_probe_shader(ID3D12GraphicsCommandList *list)
 static bool stream_pipelines;
 static bool red_only;
 static bool layers;
+static bool layer_stencil;
+static bool layer_render_pass;
+static bool layer_delay;
+static bool layer_late_wait;
 static DXGI_FORMAT layer_depth = DXGI_FORMAT_D32_FLOAT;
 
 // Two overlapping surfaces, a half-screen occluder and a strip drawn after the capture.
@@ -1195,6 +1203,7 @@ static void create_game_pipeline(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc,
 	stream.gs.value = desc.GS;
 	stream.blend.value = desc.BlendState;
 	memcpy(&stream.depth_stencil.value, &desc.DepthStencilState, sizeof(desc.DepthStencilState));
+	stream.depth_stencil.value.DepthBoundsTestEnable = layer_render_pass;
 	stream.depth_stencil_format.value = desc.DSVFormat;
 	stream.rasterizer.value = desc.RasterizerState;
 	stream.render_targets.value.NumRenderTargets = desc.NumRenderTargets;
@@ -1239,9 +1248,9 @@ static void create_pipelines()
 	sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 	parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
 	parameters[2].Constants.ShaderRegister = 1;
-	parameters[2].Constants.Num32BitValues = root_constants;
-	parameters[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
-	signature.NumParameters = root_constants ? 3 : 2;
+	parameters[2].Constants.Num32BitValues = material_transfer ? 16 : root_constants;
+	parameters[2].ShaderVisibility = material_transfer ? D3D12_SHADER_VISIBILITY_VERTEX : D3D12_SHADER_VISIBILITY_PIXEL;
+	signature.NumParameters = root_constants || material_transfer ? 3 : 2;
 	signature.pParameters = parameters;
 	signature.NumStaticSamplers = 1;
 	signature.pStaticSamplers = &sampler;
@@ -1310,7 +1319,15 @@ static void create_pipelines()
 		{ "COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 2, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0 },
 	};
 
+	std::string transfer_shader;
+	if (material_transfer) {
+		ID3DBlob *blob;
+		CHECK(D3DReadFileToBlob(L"transfer.hlsl", &blob));
+		transfer_shader.assign(static_cast<const char *>(blob->GetBufferPointer()), blob->GetBufferSize());
+		blob->Release();
+	}
 	const std::string source = layers ? layer_shader :
+		material_transfer ? "#define TRANSFER " + std::to_string(material_transfer) + "\n" + transfer_shader :
 		material_mrt && material_direct ? std::string("#define MATERIAL_REORDERED\n") + shader_source :
 		material_ambiguous ? std::string("#define MATERIAL_AMBIGUOUS\n") + shader_source :
 		material_normal ? std::string("#define MATERIAL_NORMAL\n") + shader_source :
@@ -1398,6 +1415,14 @@ static void create_pipelines()
 			desc.DepthStencilState.DepthEnable = TRUE;
 			desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
 			desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+			if (layer_stencil) {
+				auto &depth = desc.DepthStencilState;
+				depth.StencilEnable = TRUE;
+				depth.StencilReadMask = 0xc0;
+				depth.StencilWriteMask = 0x0f;
+				depth.FrontFace = depth.BackFace = { D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+					D3D12_STENCIL_OP_REPLACE, D3D12_COMPARISON_FUNC_EQUAL };
+			}
 		}
 		ID3DBlob *gs = nullptr;
 		if (geometry) {
@@ -1526,6 +1551,8 @@ static void create_scene(UINT mesh_count)
 			for (v = 0; v < 6; v++)
 				indices[j * 6 + v] = (UINT16)(j * 4 + quad[v]);
 		}
+		if (layer_stencil)
+			std::swap(indices[12], indices[13]); // Exercise both stencil faces on the half-screen quad.
 		if (ib_views)
 			std::fill_n(indices + INDICES, VIEW_COUNT - 1, UINT16(0));
 
@@ -1605,6 +1632,79 @@ static void create_scene(UINT mesh_count)
 		D3D12_TEXTURE_COPY_LOCATION dst = {}, src = {};
 		UINT *texels = (UINT*)(data + at);
 
+		if (tile_test != TileTest::None && i == TEST_TEXTURE_B) {
+			desc = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 256, 128, 1, 2, DXGI_FORMAT_R8G8B8A8_UNORM,
+				{1, 0}, D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE};
+			auto &texture = textures[i];
+			CHECK(device->CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&texture)));
+			UINT tiles;
+			device->GetResourceTiling(texture, &tiles, nullptr, nullptr, nullptr, 0, nullptr);
+			D3D12_HEAP_DESC allocation{UINT64(tiles) * D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
+				{D3D12_HEAP_TYPE_DEFAULT}, 0, D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES};
+			CHECK(device->CreateHeap(&allocation, IID_PPV_ARGS(&fixture_heap)));
+			const UINT mip = tile_test == TileTest::Copy ? 1 : 0;
+			const bool shared = tile_test == TileTest::Alias || tile_test == TileTest::SharedHeap;
+			dst.pResource = texture;
+			dst.SubresourceIndex = mip;
+			src.pResource = upload;
+			src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+			src.PlacedFootprint = {at, {desc.Format, 128, 128u >> mip, 1, 512}};
+			std::fill_n(texels, 128 * 128, 0xff0000ffu);
+			at += 65536;
+			D3D12_TILED_RESOURCE_COORDINATE origin{};
+			D3D12_TILE_REGION_SIZE one{1};
+			if (tile_test == TileTest::Stream)
+				queue->UpdateTileMappings(texture, 1, &origin, nullptr, fixture_heap, 1, nullptr, nullptr, nullptr, D3D12_TILE_MAPPING_FLAG_NONE);
+			else
+				queue->UpdateTileMappings(texture, 1, nullptr, nullptr, fixture_heap, 1, nullptr, nullptr, nullptr, D3D12_TILE_MAPPING_FLAG_NONE);
+			list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+			if (tile_test == TileTest::Copy) {
+				list->CopyTiles(texture, &origin, &one, upload, 0, D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE);
+			} else {
+				if (shared) {
+					list->CopyTextureRegion(&dst, 128, 0, 0, &src, nullptr);
+					transition(list, texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+				}
+				CHECK(list->Close());
+				queue->ExecuteCommandLists(1, (ID3D12CommandList**)&list);
+				wait_for(signal());
+				CHECK(allocator->Reset());
+				CHECK(list->Reset(allocator, nullptr));
+				if (tile_test == TileTest::Stream) {
+					D3D12_TILED_RESOURCE_COORDINATE right{1};
+					UINT offset = 1;
+					queue->UpdateTileMappings(texture, 1, &right, nullptr, fixture_heap, 1, nullptr, &offset, nullptr, D3D12_TILE_MAPPING_FLAG_NONE);
+					list->CopyTextureRegion(&dst, 128, 0, 0, &src, nullptr);
+				} else {
+					CHECK(device->CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&copy_source)));
+					D3D12_RESOURCE_BARRIER alias{D3D12_RESOURCE_BARRIER_TYPE_ALIASING};
+					if (tile_test == TileTest::Alias) {
+						queue->CopyTileMappings(copy_source, &origin, texture, &origin, &one, D3D12_TILE_MAPPING_FLAG_NONE);
+						alias.Aliasing = {};
+					} else {
+						queue->UpdateTileMappings(copy_source, 1, &origin, &one, fixture_heap, 1, nullptr, nullptr, nullptr, D3D12_TILE_MAPPING_FLAG_NONE);
+						alias.Aliasing = {texture, copy_source};
+					}
+					list->ResourceBarrier(1, &alias);
+					transition(list, copy_source, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+					list->CopyTiles(copy_source, &origin, &one, upload, 0, D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE);
+					transition(list, copy_source, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+					std::swap(alias.Aliasing.pResourceBefore, alias.Aliasing.pResourceAfter);
+					list->ResourceBarrier(1, &alias);
+				}
+			}
+			transition(list, texture, shared ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_COPY_DEST,
+				D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+			D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+			view.Format = desc.Format;
+			view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+			view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+			view.Texture2D = {mip, 1};
+			device->CreateShaderResourceView(texture, &view, cpu);
+			cpu.ptr += view_size;
+			continue;
+		}
+
 		if ((bc5_fixture || bc_color_fixture) && i == TEST_TEXTURE_B) {
 			heap.Type = D3D12_HEAP_TYPE_DEFAULT;
 			desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -1613,13 +1713,24 @@ static void create_scene(UINT mesh_count)
 			desc.SampleDesc.Count = 1;
 			desc.MipLevels = 2;
 			desc.Format = bc6h_fixture ? DXGI_FORMAT_BC6H_UF16 : bc_color_fixture ? DXGI_FORMAT_BC7_UNORM_SRGB : DXGI_FORMAT_BC5_UNORM;
-			if (placed_fixture) {
+			if (reserved_fixture || placed_fixture) {
 				D3D12_HEAP_DESC allocation{};
-				allocation.SizeInBytes = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+				if (reserved_fixture) {
+					desc.Layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE;
+					CHECK(device->CreateReservedResource(&desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&textures[i])));
+					UINT tiles = 0;
+					device->GetResourceTiling(textures[i], &tiles, nullptr, nullptr, nullptr, 0, nullptr);
+					allocation.SizeInBytes = 2ull * tiles * D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
+				} else {
+					allocation.SizeInBytes = device->GetResourceAllocationInfo(0, 1, &desc).SizeInBytes;
+				}
 				allocation.Properties = heap;
 				allocation.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
 				CHECK(device->CreateHeap(&allocation, IID_PPV_ARGS(&fixture_heap)));
-				CHECK(device->CreatePlacedResource(fixture_heap, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST, NULL, IID_PPV_ARGS(&textures[i])));
+				if (reserved_fixture)
+					queue->UpdateTileMappings(textures[i], 1, nullptr, nullptr, fixture_heap, 1, nullptr, nullptr, nullptr, D3D12_TILE_MAPPING_FLAG_NONE);
+				else
+					CHECK(device->CreatePlacedResource(fixture_heap, 0, &desc, D3D12_RESOURCE_STATE_COPY_DEST, NULL, IID_PPV_ARGS(&textures[i])));
 				if (unrelated_alias) {
 					ID3D12Heap *other;
 					CHECK(device->CreateHeap(&allocation, IID_PPV_ARGS(&other)));
@@ -1968,6 +2079,8 @@ int main(int argc, char **argv)
 	UINT sync_frame = UINT_MAX;
 	bool cycle_pipelines = false;
 	bool wheel = false;
+	bool webui = false;
+	const char *(*webui_probe)(const char *) = nullptr;
 	bool load_dll = true, profile = false, profile_present = false, threaded = false, debug = false, gpu_debug = false, dump_sampler = false, probe_converter = false;
 	const char *dump = NULL, *preload = NULL, *postload = NULL;
 	bool early_device = false, concurrent_init = false;
@@ -1989,17 +2102,45 @@ int main(int argc, char **argv)
 	const char *times_path = NULL;
 
 	for (int a = 1; a < argc; a++) {
+		if (!strcmp(argv[a], "webui")) {
+			webui = true;
+			continue;
+		}
+		if (!strncmp(argv[a], "transfer", 8)) {
+			const char *mode = argv[a] + 8;
+			if (!*mode) material_transfer = 1;
+			else if (!strcmp(mode, "-matrix")) material_transfer = 2;
+			else if (!strcmp(mode, "-uv")) material_transfer = 3;
+			else if (!strcmp(mode, "-output")) material_transfer = 4;
+			else return 1;
+			continue;
+		}
 		if (!strncmp(argv[a], "preload=", 8)) { preload = argv[a] + 8; continue; }
 		if (!strncmp(argv[a], "postload=", 9)) { postload = argv[a] + 9; continue; }
 		if (!strcmp(argv[a], "early-device")) { early_device = true; continue; }
 		if (!strcmp(argv[a], "concurrent-init")) { concurrent_init = true; continue; }
-		if (!strcmp(argv[a], "layers") || !strcmp(argv[a], "layers-d24")) {
+		if (!strcmp(argv[a], "layers-delay") || !strcmp(argv[a], "layers-late-wait")) {
+			layers = layer_delay = true;
+			layer_late_wait = !strcmp(argv[a], "layers-late-wait");
+			continue;
+		}
+		if (!strcmp(argv[a], "layers-pass")) {
+			layers = stream_pipelines = layer_render_pass = true;
+			continue;
+		}
+		if (!strcmp(argv[a], "layers") || !strcmp(argv[a], "layers-d24") || !strcmp(argv[a], "layers-stencil")) {
 			layers = true;
-			if (!strcmp(argv[a], "layers-d24"))
+			layer_stencil = !strcmp(argv[a], "layers-stencil");
+			if (layer_stencil || !strcmp(argv[a], "layers-d24"))
 				layer_depth = DXGI_FORMAT_D24_UNORM_S8_UINT;
 			continue;
 		}
 		if (!strcmp(argv[a], "bc6h-mip")) { bc_color_fixture = bc6h_fixture = true; continue; }
+		if (!strcmp(argv[a], "bc5-reserved")) { bc5_fixture = reserved_fixture = true; continue; }
+		if (!strcmp(argv[a], "tile-stream")) { tile_test = TileTest::Stream; continue; }
+		if (!strcmp(argv[a], "tile-copy")) { tile_test = TileTest::Copy; continue; }
+		if (!strcmp(argv[a], "tile-alias")) { tile_test = TileTest::Alias; continue; }
+		if (!strcmp(argv[a], "tile-shared-heap")) { tile_test = TileTest::SharedHeap; continue; }
 		if (!strcmp(argv[a], "bc5-clamp")) { bc5_fixture = clamp_fixture = true; continue; }
 		if (!strcmp(argv[a], "bc5-unrelated-alias")) { bc5_fixture = placed_fixture = unrelated_alias = true; continue; }
 		if (!strcmp(argv[a], "bc5-late-top")) { bc5_fixture = late_top = true; continue; }
@@ -2244,6 +2385,12 @@ int main(int argc, char **argv)
 		printf("lockstep needs more frames= than warmup= and cannot be combined with min-ms= or appear=\n");
 		return 1;
 	}
+	if (layer_delay && (threaded || scene_queue_mode || interleave || draw_from || bc5_fixture || bundle_state ||
+	    (layer_late_wait && (!side_test || passes != 2 || !warmup || warmup >= frame_count)) ||
+	    !((passes == 1 && mesh_count == 2) || (passes == 2 && mesh_count == 1)))) {
+		printf("layers-delay requires two consecutive draws on one or two lists\n");
+		return 1;
+	}
 	if (scene_queue_mode && side_test) {
 		printf("queue2=1 and side cannot be combined\n");
 		return 1;
@@ -2297,9 +2444,15 @@ int main(int argc, char **argv)
 
 		GetModuleFileNameW(NULL, path, MAX_PATH);
 		wcscpy_s(wcsrchr(path, L'\\') + 1, 16, L"d3d11.dll");
-		if (!LoadLibraryW(path)) {
+		HMODULE importer = LoadLibraryW(path);
+		if (!importer) {
 			printf("could not load %ls: %lu\n", path, GetLastError());
 			return 1;
+		}
+		if (webui) {
+			webui_probe = reinterpret_cast<decltype(webui_probe)>(GetProcAddress(importer, "WebUIProbe"));
+			if (!webui_probe)
+				return 1;
 		}
 	}
 
@@ -2609,6 +2762,8 @@ int main(int argc, char **argv)
 		if (appear_frames && profile)
 			profiling = getenv("STEADY") ? in_window == 5 || in_window == 6 : in_window == 0 || in_window == 1;
 		finish_generated();
+		if (webui_probe && f == GENERATED_FROM + 1)
+			printf("webui repeat %s\n", webui_probe("state"));
 		UINT index = (swap_chain->GetCurrentBackBufferIndex() + deferred_generated) % BACK_BUFFERS;
 		Frame *frame = &frames[index];
 		D3D12_VIEWPORT viewport = { 0, 0, (float)WIDTH, (float)HEIGHT, 0, 1 };
@@ -2674,11 +2829,10 @@ int main(int argc, char **argv)
 		D3D12_RESOURCE_BARRIER split{};
 		split.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
 		split.Transition = {textures[TEST_TEXTURE_B], 1, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE};
-		for (i = 0; i < 2; i++) {
-			ID3D12GraphicsCommandList *list = lists[i];
-
-			CHECK(list->Reset(frame->allocators[i], NULL));
-			if (split_fixture && (f || i)) {
+		auto reset_list = [&](UINT index) {
+			ID3D12GraphicsCommandList *list = lists[index];
+			CHECK(list->Reset(frame->allocators[index], NULL));
+			if (split_fixture && (f || index)) {
 				split.Flags = D3D12_RESOURCE_BARRIER_FLAG_END_ONLY;
 				list->ResourceBarrier(1, &split);
 				auto restore = split;
@@ -2688,7 +2842,10 @@ int main(int argc, char **argv)
 			}
 			list->SetDescriptorHeaps(1, &gpu_heap);
 			list->SetGraphicsRootSignature(root_signature);
-			if (root_constants) {
+			if (material_transfer) {
+				const float identity[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+				list->SetGraphicsRoot32BitConstants(2, 16, identity, 0);
+			} else if (root_constants) {
 				const float initial[4] = { 1, 0, 0, 0 };
 				const float tail[2] = { 1, 1 };
 				list->SetGraphicsRoot32BitConstants(2, 4, initial, 0);
@@ -2699,7 +2856,9 @@ int main(int argc, char **argv)
 			list->RSSetViewports(1, &viewport);
 			list->RSSetScissorRects(1, &scissor);
 			list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-		}
+		};
+		reset_list(0);
+		reset_list(1);
 
 		// Buffers uploaded anew every frame, as for what an engine
 		// animates on the CPU
@@ -2784,6 +2943,11 @@ int main(int argc, char **argv)
 			list->CopyTextureRegion(&dst, 0, 0, 0, &src, NULL);
 			transition(list, dst.pResource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
 		};
+		if (reserved_fixture && f == 100) {
+			UINT offset = UINT(fixture_heap->GetDesc().SizeInBytes / (2 * D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT));
+			queue->UpdateTileMappings(textures[TEST_TEXTURE_B], 1, nullptr, nullptr, fixture_heap, 1, nullptr, &offset, nullptr, D3D12_TILE_MAPPING_FLAG_NONE);
+			write_bc5_mip(lists[0], 0);
+		}
 		if (refresh_fixture && f == 100)
 			write_bc5_mip(lists[0], 0);
 		if (other_mip_fixture)
@@ -3149,7 +3313,9 @@ int main(int argc, char **argv)
 		else
 			transition(lists[0], back_buffers[index], D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
 		lists[0]->ClearRenderTargetView(target, clear, 0, NULL);
-		if (layers)
+		if (layer_stencil)
+			lists[0]->ClearDepthStencilView(depth_handle, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 0, 0x50, 0, nullptr);
+		else if (layers)
 			lists[0]->ClearDepthStencilView(depth_handle, D3D12_CLEAR_FLAG_DEPTH, 0, 0, 0, nullptr);
 
 		auto hidden = [&](UINT m) {
@@ -3160,7 +3326,7 @@ int main(int argc, char **argv)
 			for (UINT m = draw_from; m < mesh_count && m < scene_parts.size(); ++m)
 				draws_per_pass -= hidden(m);
 
-		auto record_pass = [&](UINT pass) {
+		auto record_pass = [&](UINT pass, bool unrelated = false) {
 			UINT which = pass < first_list_passes ? 0 : 1;
 			ID3D12GraphicsCommandList *list = lists[which];
 			ID3D12PipelineState *pipeline = NULL;
@@ -3168,6 +3334,8 @@ int main(int argc, char **argv)
 			UINT m;
 
 			list->OMSetRenderTargets(1, &target, FALSE, layers ? &depth_handle : nullptr);
+			if (layer_stencil)
+				list->OMSetStencilRef(0x42);
 			for (m = draw_from; m < mesh_count; m++) {
 				Mesh *mesh = &meshes[m];
 				if (hidden(m))
@@ -3240,7 +3408,12 @@ int main(int argc, char **argv)
 				constants[2] = 0.035f;
 				constants[3] = 0.05f;
 				constants[4] = constants[5] = constants[6] = constants[7] = 1.0f;
-				if (material_dot || material_product) {
+				if (material_transfer) {
+					const float scene[16] = {
+						constants[2],0,0,0, 0,constants[3],0,0, 0,0,0.25f,0, constants[0],constants[1],0.5f,1
+					};
+					memcpy(constants, scene, sizeof(scene));
+				} else if (material_dot || material_product) {
 					std::fill_n(constants + 8, 32, 0.0f);
 					constants[8] = constants[13] = constants[18] = constants[35] = 1;
 					if (material_product > 1) {
@@ -3297,14 +3470,80 @@ int main(int argc, char **argv)
 					CHECK(bundle->Close());
 					list->ExecuteBundle(bundle);
 				}
-				if (!bundle_draws)
+				if (layer_delay) {
+					const UINT phase = unrelated ? 4 : pass * draws_per_pass + m - draw_from + 1;
+					if (phase == 2)
+						list->ClearDepthStencilView(depth_handle, D3D12_CLEAR_FLAG_DEPTH, 0, 0, 0, nullptr);
+					list->DrawIndexedInstanced(mesh->count, 1, mesh->first, 0, phase);
+					if (phase == 2)
+						list->DrawIndexedInstanced(6, 1, 18, 0, 3);
+				} else if (layer_render_pass) {
+					ID3D12GraphicsCommandList4 *pass_list;
+					CHECK(list->QueryInterface(IID_PPV_ARGS(&pass_list)));
+					D3D12_RENDER_PASS_RENDER_TARGET_DESC color = { target };
+					color.BeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE;
+					color.EndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE;
+					D3D12_RENDER_PASS_DEPTH_STENCIL_DESC depth = { depth_handle };
+					depth.DepthBeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_PRESERVE;
+					depth.DepthEndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_PRESERVE;
+					depth.StencilBeginningAccess.Type = D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_NO_ACCESS;
+					depth.StencilEndingAccess.Type = D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_NO_ACCESS;
+					pass_list->BeginRenderPass(1, &color, &depth, D3D12_RENDER_PASS_FLAG_NONE);
+					pass_list->DrawIndexedInstanced(mesh->count, 1, mesh->first, 0, 0);
+					pass_list->EndRenderPass();
+					pass_list->Release();
+				} else if (!bundle_draws)
 					list->DrawIndexedInstanced(mesh->count, 1, mesh->first, 0, 0);
 				if (between_draws_fixture && !pass && m == TEST_TEXTURE)
 					write_bc5_mip(list, 0);
 			}
 		};
 
-		if (threaded && passes > first_list_passes) {
+		const bool sequential_layers = layer_delay && passes == 2;
+		const UINT64 side_start = 3ull * f;
+		auto submit_first = [&] {
+			if (side) {
+				if (!side_queue) {
+					D3D12_COMMAND_QUEUE_DESC desc = {};
+					desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+					CHECK(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&side_queue)));
+					CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&side_fence)));
+					CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&side_cpu_fence)));
+				}
+				if (layer_delay)
+					CHECK(side_queue->Wait(fence, fence_value));
+				CHECK(side_queue->Wait(side_cpu_fence, f));
+				CHECK(side_queue->Signal(side_fence, side_start));
+				CHECK(queue->Wait(side_fence, side_start));
+				side_queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[0]);
+				CHECK(side_queue->Signal(side_fence, side_start + 1));
+				if (!sequential_layers || !layer_late_wait)
+					CHECK(queue->Wait(side_fence, side_start + 1));
+				if (!sequential_layers)
+					CHECK(side_cpu_fence->Signal(f));
+			} else {
+				queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[0]);
+			}
+		};
+
+		if (sequential_layers) {
+			record_pass(0);
+			CHECK(lists[0]->Close());
+			submit_first();
+			if (side && !layer_late_wait) {
+				// The wait covers the layer capture but not this independent copy.
+				reset_list(0);
+				record_pass(0, true);
+				CHECK(lists[0]->Close());
+				side_queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[0]);
+				CHECK(side_queue->Signal(side_fence, side_start + 2));
+			}
+			record_pass(1);
+			if (side) {
+				CHECK(queue->Wait(side_fence, side_start + (layer_late_wait ? 1 : 2)));
+				CHECK(side_cpu_fence->Signal(f));
+			}
+		} else if (threaded && passes > first_list_passes) {
 			// The passes of the first list here and the others on a thread of their own, each to its list
 			std::thread other([&] {
 				for (UINT later = first_list_passes; later < passes; later++)
@@ -3337,6 +3576,8 @@ int main(int argc, char **argv)
 			transition(lists[1], back_buffers[index], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
 		}
 		for (auto *list : lists) {
+			if (sequential_layers && list == lists[0])
+				continue;
 			if (split_fixture && (f + 1 < frame_count || list == lists[0])) {
 				split.Flags = D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY;
 				list->ResourceBarrier(1, &split);
@@ -3362,30 +3603,15 @@ int main(int argc, char **argv)
 		const UINT generated_before = deferred_generated / 2;
 		start_generated(generated_before);
 		finish_generated();
-		const bool submit_together = alias_fixture || unrelated_alias || late_top;
-		if (side_test && f >= warmup) {
-			if (!side_queue) {
-				D3D12_COMMAND_QUEUE_DESC desc = {};
-				desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-				CHECK(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&side_queue)));
-				CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&side_fence)));
-				CHECK(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&side_cpu_fence)));
-			}
-			CHECK(side_queue->Wait(side_cpu_fence, f));
-			CHECK(side_queue->Signal(side_fence, 2 * (UINT64)f));
-			CHECK(queue->Wait(side_fence, 2 * (UINT64)f));
-			side_queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[0]);
-			CHECK(side_queue->Signal(side_fence, 2 * (UINT64)f + 1));
-			CHECK(queue->Wait(side_fence, 2 * (UINT64)f + 1));
-			CHECK(side_cpu_fence->Signal(f));
-		} else if (scene_queue_mode) {
+		const bool submit_together = !side && (alias_fixture || unrelated_alias || late_top);
+		if (scene_queue_mode) {
 			// After the copy of the frame before out of side_target
 			CHECK(scene_queue->Wait(scene_fence, 2 * (UINT64)f));
 			scene_queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[0]);
 		} else if (submit_together) {
 			queue->ExecuteCommandLists(2, (ID3D12CommandList**)lists);
-		} else {
-			queue->ExecuteCommandLists(1, (ID3D12CommandList**)&lists[0]);
+		} else if (!sequential_layers) {
+			submit_first();
 		}
 		start_generated(deferred_generated - generated_before);
 		finish_generated();
@@ -3449,7 +3675,13 @@ int main(int argc, char **argv)
 				marker_failure_reported = true;
 			}
 		}
+		if (webui_probe && f == GENERATED_FROM + 1)
+			printf("webui boundary %s\n", webui_probe("state"));
 		CHECK(swap_chain->Present(0, DXGI_PRESENT_ALLOW_TEARING));
+		if (webui_probe && f == GENERATED_FROM)
+			printf("webui request %s\n", webui_probe(R"({"id":0,"seq":1})"));
+		if (webui_probe && f == GENERATED_FROM + 1)
+			printf("webui present %s\n", webui_probe("state"));
 		if (wheel && f >= GENERATED_FROM && !check_wheel(hwnd, f - GENERATED_FROM + 1))
 			return 1;
 		if (interleave)

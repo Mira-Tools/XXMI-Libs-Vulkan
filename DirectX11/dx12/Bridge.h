@@ -66,6 +66,7 @@ class HackerDevice;
 class ShimContext;
 class ShimDevice;
 struct ShimResource;
+class ShimTexture2D;
 struct ShimView;
 
 enum Dx12ShimBackend {
@@ -412,6 +413,7 @@ public:
 	~Dx12GameListResources();
 
 	ID3D12Resource *TransitionGameTexture(ID3D11Resource *texture, D3D12_RESOURCE_STATES state);
+	bool ReuseDepthCopy(const ShimTexture2D *source, const ShimResource *destination) const;
 	bool Transition(ShimResource *resource, D3D12_RESOURCE_STATES state, bool overwrite = false);
 	bool TransitionView(const ShimView *view, D3D12_RESOURCE_STATES state);
 	void CommitWrites();

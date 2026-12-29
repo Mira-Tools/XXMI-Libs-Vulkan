@@ -563,6 +563,11 @@ $enabled = $step == 920
 
 [ShaderRegexChecks]
 shader_model = vs_4_0 vs_4_1 vs_5_0 vs_5_1
+; The same callback can do additional work on a virtual skinning draw.
+local $kind = DRAW_TYPE
+if $kind == 1 && @so0
+    handling = skip
+endif
 if $enabled
     CheckTextureOverride = vb0
 endif
@@ -576,6 +581,41 @@ EOF
 		bad=1
 	else
 		echo "conditional index reach: OK (both hidden on activation, no engine draws after warmup)"
+	fi
+
+	# The first draw on activation reads the last disabled draw's local value.
+	cat > "$dir/Mods/harness.ini" <<'EOF'
+[Constants]
+global $step = 0
+global $enabled = 0
+
+[Present]
+$step = $step + 1
+$enabled = $step == 60
+
+[ShaderRegexChecks]
+shader_model = vs_4_0 vs_4_1 vs_5_0 vs_5_1
+run = CommandListHistory
+
+[CommandListHistory]
+local $prev
+if @so0
+    handling = skip
+endif
+if $enabled
+    if $prev >= 58
+        handling = skip
+    endif
+endif
+$prev = $step
+EOF
+	out=$(cd "$dir" && timeout 60 ./harness.exe $args test frames=70 warmup=10 capture=59,60,61,62 2>&1)
+	got=$(echo "$out" | awk '/^  mesh *[0-9]+ [AB] / {print $NF}' | xargs)
+	if [ "$got" != "drawn drawn drawn drawn hidden hidden drawn drawn" ]; then
+		echo "local variable across draws: FAILED (A/B: $got)"
+		bad=1
+	else
+		echo "local variable across draws: OK"
 	fi
 	exit "$bad"
 )
@@ -1566,14 +1606,15 @@ match_distance = 0
 	done
 	local ini=run/d3dx.ini
 	cp "$ini" "$ini.dhash" || { ok=0; return; }
-	sed -i '/^\[Rendering\]/a dhash_allow_rehash = 1' "$ini"
-	for fixture in bc5-clamp bc5-streamed dhash-rt dhash-uav dhash-uav-mip bc5-tiles bc5-mip bc7-mip bc5-refresh bc5-placed; do
-		local digest=3c3c3c3c3c3c3c3c
+	for fixture in bc5-reserved bc5-clamp bc5-streamed dhash-rt dhash-uav dhash-uav-mip bc5-tiles bc5-mip bc7-mip bc5-refresh bc5-placed; do
+		local digest=3c3c3c3c3c3c3c3c rehash=1
 		case "$fixture" in
 			bc7-mip) digest=000700010000ffff ;;
 			bc5-tiles|bc5-refresh) digest=000000000000ffff ;;
+			bc5-reserved) digest=000000000000ffff; rehash=0 ;;
 			dhash-rt|dhash-uav|dhash-uav-mip) digest=ffff00000000ffff ;;
 		esac
+		sed '/^\[Rendering\]/a dhash_allow_rehash = '"$rehash" "$ini.dhash" > "$ini"
 		local matched=$(filter_picture "$fixture-match" "if ps-t1->HammingDistance(FilterExpected) == 0
     ps-t0 = ResourceFilterTex
 endif
@@ -1684,7 +1725,7 @@ analyse_frame = NO_VK_F24
 """, encoding="utf-8")
         subprocess.run([root / "harness.exe", "frames=30", "meshes=64", "passes=2", "test", fixture],
                        cwd=root, check=True, timeout=60)
-        logs = list(root.glob("FrameAnalysis-*/log.txt"))
+        logs = list(root.glob("FrameAnalysis/FrameAnalysis-*/log.txt"))
         assert logs, fixture
         return [log.read_text().splitlines() for log in logs]
 
@@ -1708,7 +1749,17 @@ for lines in capture("bc5-between-draws"):
         assert "dhash=000000000000ffff" in line, line
         assert "fingerprint=v1:" + "000000ff"*16 + " fp_mip=01" in line, line
 print("filter: OK (frame analysis across a texture overwrite without a texture dump)")
-for fixture, preferred in (("bc5-array-partial", 256), ("bc5-array", 256),
+for fixture, mip in (("tile-stream", 0), ("tile-copy", 1), ("tile-alias", None), ("tile-shared-heap", None)):
+    for lines in capture(fixture):
+        bindings = [line for line in lines if "256x128 format=28 " in line]
+        assert len(bindings) == 4, (fixture, bindings)
+        for line in bindings:
+            if mip is None:
+                assert "dhash_status=no_initialized_mip" in line and "fp_status=no_initialized_mip" in line, line
+            else:
+                assert "dhash=" in line and "fingerprint=v1:" + "ff0000ff"*16 + f" fp_mip={mip:02}" in line, line
+print("filter: OK (reserved texture streaming, tile writes and shared mappings)")
+for fixture, preferred in (("bc5-array-partial", 256), ("bc5-array", 256), ("bc5-reserved", 256),
                            ("bc5-alias", 256), ("bc5-unrelated-alias", 256),
                            ("bc5-late-top", 256), ("bc5-late-top", 4)):
     for lines in capture(fixture, preferred):

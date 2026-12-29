@@ -10,6 +10,7 @@
 
 struct ShimResource;
 struct ShimState;
+class ShimDepthStencilState;
 
 // What HackerContext does around every Draw and Dispatch of a D3D11 game, for
 // the draws and dispatches a D3D12 game records: run the [ShaderOverride]
@@ -98,17 +99,30 @@ static inline bool Dx12DrawWanted(Dx12GraphicsCommandList *list)
 // it: the proxy then has nothing left to do.
 bool Dx12Draw(Dx12GraphicsCommandList *list, bool indexed, UINT count, UINT instances, UINT start,
 		INT base_vertex, UINT start_instance);
-bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z);
+struct Dx12IndirectCommand {
+	const Dx12IndirectSignature &info;
+	ID3D12CommandSignature *signature;
+	UINT maximum;
+	ID3D12Resource *arguments;
+	UINT64 offset;
+	ID3D12Resource *count;
+	UINT64 count_offset;
+
+	void Issue(Dx12GraphicsCommandList *list, bool modified = false) const;
+	void Log(FILE *file) const;
+};
+
+bool Dx12Dispatch(Dx12GraphicsCommandList *list, UINT x, UINT y, UINT z, const Dx12IndirectCommand *indirect = nullptr);
 // The draws and dispatches of the list that were not stopped for are counted
 // on it, and handed on here: before the engine is asked about one that is, and
 // when the list is closed
 void Dx12FlushFastDraws(Dx12GraphicsCommandList *list);
 
 extern volatile UINT dx12_standins_live;
-extern volatile LONG dx12_skin_texcoords_live;
+extern volatile LONG dx12_tracked_skins_live;
 inline bool Dx12TrackGameWrites()
 {
-	return dx12_standins_live || dx12_skin_texcoords_live;
+	return dx12_standins_live || dx12_tracked_skins_live;
 }
 void Dx12GameBufferWritten(Dx12GraphicsCommandList *list, ID3D12Resource *resource, UINT64 offset = 0, UINT64 bytes = 0);
 void Dx12GameBufferCleared(Dx12GraphicsCommandList *list, ID3D12Resource *resource, const Dx12DescriptorSlot &view);
@@ -165,14 +179,14 @@ Dx12GraphicsCommandList *Dx12ScopeCommandList();
 bool Dx12ShaderStageFromType(wchar_t shader_type, Dx12ShaderStage *stage);
 
 // A range of the game's constant buffer at the register, read on the CPU
-// while the call is recorded. False unless the buffer is in upload memory, the
-// bytes lie within the size the shader declares for it, and `bound` (what the
-// shim context has at the slot) is null or the buffer published for it.
+// while the call is recorded. Only initialized root constants or CPU-visible
+// ranges within the shader's declaration and the current binding are readable.
 bool Dx12ScopeReadConstant(Dx12ShaderStage stage, UINT slot, UINT byte_offset, ID3D11Buffer *bound, void *data, UINT bytes);
 // Whether the game's pipeline has a shader for the stage
 bool Dx12ScopeHasShader(Dx12ShaderStage stage);
+D3D12_DEPTH_STENCIL_DESC2 Dx12DrawDepthStencilState(const ShimDepthStencilState *state, bool inherit_pipeline);
 UINT Dx12DrawColorWrites(const ShimState &mod, bool inherit_pipeline);
-struct Dx12DepthStencilAccess Dx12DrawDepthStencilAccess(const ShimState &mod, bool inherit_pipeline);
+bool Dx12DrawHasSamples(const ShimState &mod, bool inherit_pipeline);
 bool Dx12ScopeRegionHash(ID3D11Buffer *buffer, UINT offset, UINT bytes, uint32_t *hash);
 uint32_t ScopeMeshHash(ID3D11Buffer *buffer, DrawCallInfo &call, DXGI_FORMAT index_format, UINT stride);
 ID3D11Buffer* Dx12ScopeVertexBuffer(UINT slot, UINT *stride);
@@ -208,6 +222,9 @@ class ResourceCopyOperation;
 void Dx12NoteSkinBinding(bool index, const TextureOverride *override, const ResourceCopyOperation *binding);
 const TextureOverride *Dx12SetSkinDrawOverride(const TextureOverride *override);
 bool Dx12InSkinDispatch();
+bool Dx12MatchesSkinOutput(uint32_t output, uint32_t blend);
+void Dx12SkipSkinPosition(const TextureOverride *override);
+void Dx12CheckSkinPosition();
 const SkinTexcoord *Dx12SkinTexcoord(const TextureOverride *override);
 bool Dx12SkinCheckNeedsNativeWeights(UINT slot);
 void Dx12NoteSkinVertexWrite(UINT slot, bool was_unbound);

@@ -41,6 +41,87 @@ endif
     with tempfile.TemporaryDirectory() as temp:
         shaders = Path(temp)
         execute(harness, ["compile", shaders], shaders)
+        stages = ("hs", "ds", "gs")
+        for stage in stages:
+            shutil.copyfile(corpus / f"{stage}.dxbc", shaders / f"{stage}.bin")
+        for api in ("dx11-patch", "dx12-patch"):
+            for primary in stages:
+                rule = f"[FingerprintOverridePatch]\nmatch_fingerprint = {tokens[primary + '.dxbc']}\n"
+                for stage in stages:
+                    if stage != primary:
+                        rule += f"match_{stage}_fingerprint = {tokens[stage + '.dxbc']}\n"
+                rule += "handling = skip\n"
+                if render(harness, dll, shaders, rule, api)["black"] != 256:
+                    raise RuntimeError(f"{api} missed {primary} with both companion stages")
+                other = next(stage for stage in stages if stage != primary)
+                mismatch = rule.replace(tokens[other + ".dxbc"], tokens[other + "-variant.dxbc"])
+                pixels = render(harness, dll, shaders, mismatch, api)
+                if pixels["red"] != 256:
+                    raise RuntimeError(f"{api} {primary} mismatched {other} companion: {pixels}")
+        for fmt in ("dxbc", "dxil"):
+            shutil.copyfile(corpus / f"dispatch.{fmt}", shaders / "cb_cs.bin")
+            token = tokens[f"dispatch.{fmt}"]
+            fix = f"[FingerprintFixDispatch]\nmatch_fingerprint = {token}\nreplace_{fmt} = "
+            for name, expected in (("dispatch-fix", "red"), ("dispatch-incompatible", "black")):
+                binary = corpus / f"{name}.{fmt}"
+                for api in ("dx12-dispatch", "dx12-dispatch-indirect"):
+                    pixels = render(harness, dll, shaders, fix + binary.name + "\n", api, [binary])
+                    if pixels[expected] != 256:
+                        raise AssertionError(f"{api} {binary.name}: expected {expected}, got {pixels}")
+            binary = corpus / f"dispatch-fix.{fmt}"
+            skip = f"""[Constants]
+global $index = 0
+[FingerprintOverrideSkipDispatch]
+match_fingerprint = {token}
+$index = $index + 1
+if $index == 3
+    handling = skip
+endif
+"""
+            pixels = render(harness, dll, shaders, skip + fix + binary.name + "\n", "dx12-dispatch-indirect", [binary])
+            if pixels["black"] != 256:
+                raise AssertionError(f"indirect skip {fmt}: {pixels}")
+            for skip_indirect, expected in ((False, -1), (True, 702)):
+                rule = f"""[Constants]
+global $calls = 0
+global $inherited = 0
+[FingerprintOverrideRoot]
+match_fingerprint = {token}
+$calls = $calls + 1
+if $calls == 2
+    $inherited = cs-cb0->Uint(65 * 16 + 4)
+    handling = skip
+elif {int(skip_indirect)}
+    handling = skip
+endif
+[ShaderOverrideDraw]
+hash = {fnv64((shaders / "vs.bin").read_bytes())}
+if $inherited == {expected}
+    handling = skip
+endif
+"""
+                pixels = render(harness, dll, shaders, rule, "dx12-cb-indirect")
+                if pixels["black"] != 256:
+                    raise AssertionError(f"indirect root CBV {fmt} {skip_indirect=}: {pixels}")
+            for api, vertex, count in (("dx12-cb-warm", "vs.bin", 5), ("dx12-dispatch-indirect", "slices.bin", 4)):
+                rule = f"""[Constants]
+global $calls = 0
+global $posts = 0
+[FingerprintOverrideDispatch]
+match_fingerprint = {token}
+$calls = $calls + 1
+post $posts = $posts + 1
+[ShaderOverrideDraw]
+hash = {fnv64((shaders / vertex).read_bytes())}
+if $calls == {count} && $posts == {count}
+    handling = skip
+endif
+"""
+                if api == "dx12-dispatch-indirect":
+                    rule += fix + binary.name + "\n"
+                pixels = render(harness, dll, shaders, rule, api, [binary])
+                if pixels["black"] != 256:
+                    raise AssertionError(f"{api} compute callback {fmt}: {pixels}")
         shutil.copyfile(corpus / "day.dxbc", shaders / "ps.bin")
         shutil.copyfile(corpus / "stripped.dxbc", shaders / "stripped.dxbc")
         fix = strict.replace("OverrideA", "FixA") + "replace_dxbc = night.dxbc\n"
@@ -70,6 +151,16 @@ endif
         for key, data in captures.items():
             (shaders / (key + ".sfc")).write_bytes(data.encode())
         tool = dll.with_name("ShaderFingerprintTool.exe")
+        legacy = json.loads(captures["day.dxbc"])
+        legacy["features"].pop("textures")
+        (shaders / "legacy.sfc").write_text(json.dumps(legacy, separators=(",", ":")))
+        command = [tool, "family", "legacy.ini", "--include", "legacy.sfc"]
+        if subprocess.run(command, cwd=shaders, capture_output=True).returncode != 1:
+            raise AssertionError("accepted a capture without texture access data")
+        stages = ("cs", "gs", "hs", "ds")
+        subprocess.run([tool, "family", "stages.ini", "--include",
+                        *(f"{stage}.{fmt}.sfc" for stage in stages for fmt in ("dxbc", "dxil", "spirv")),
+                        "--exclude", *(f"{stage}-variant.dxbc.sfc" for stage in stages)], cwd=shaders, check=True)
         include = ["day.dxbc.sfc", "night.dxbc.sfc", "day.spirv.sfc"]
         labels = ["--exclude", "discard.dxbc.sfc", "--review", "update.dxbc.sfc"]
         for filename, examples in (("first.ini", include), ("second.ini", [*reversed(include), include[1]])):
@@ -95,7 +186,11 @@ endif
             ("day", combined, True),
             ("day", strict + f"hash = {known}\nmatch_outputs = o0.xyz\nhandling = skip", False),
             ("day", strict + "match_unknown = 1\nhandling = skip", False),
+            ("day", strict + "map_resource = t5\nhandling = skip", False),
             ("day", strict + "match_fingerprint = sfp1-00\nhandling = skip", False),
+            ("day", strict + f"match_fingerprint = sfp2-{day[5:]}\nhash = {known}\nhandling = skip", False),
+            ("day", strict.replace("sfp1-", "sfp2-") + f"hash = {known}\nhandling = skip", False),
+            ("day", auto.replace("sff1-", "sff2-") + f"hash = {known}\nhandling = skip", False),
             ("day", strict + "match_resources = cb=1\nhandling = skip", False),
         ):
             shutil.copyfile(corpus / f"{name}.dxbc", shaders / "ps.bin")
@@ -106,6 +201,16 @@ endif
                 raise AssertionError(f"{name} expected {wanted}, got {pixels} for {rule}")
             print(name, "skip" if expected else "original")
         shutil.copyfile(corpus / "music.dxbc", shaders / "ps.bin")
+        shifted = f"""[FingerprintOverrideShift]
+match_fingerprint = {tokens['shifted.dxbc']}
+map_resources = t5
+pre ps-t5 = ref ps-t3
+post ps-t5 = ref ps-t0
+"""
+        for fmt in ("dxbc", "dxil"):
+            rule = shifted.replace(tokens["shifted.dxbc"], tokens[f"shifted.{fmt}"])
+            if render(harness, dll, shaders, rule, "dx11-music")["green"] != 256:
+                raise AssertionError(f"{fmt} reference t5 did not follow the sampled texture to t1")
         for texture, color in (("ffff00000000ffff", "green"), ("ffffffffffffffff", "red")):
             music = f"""[FilterOriginal]
 match_dhash = {texture}
@@ -132,12 +237,18 @@ post ps-t1 = ref ps-t0
             if pixels[expected] != 256:
                 raise AssertionError(f"DX11 {name} expected {expected}, got {pixels}")
         for fmt in ("dxbc", "dxil"):
-            if fmt == "dxil":
-                source = shaders / "fullscreen.hlsl"
-                source.write_text("float4 main(uint id : SV_VertexID) : SV_Position {"
-                                  "return float4(id == 2 ? 3 : -1, id == 1 ? 3 : -1, 0.5, 1); }")
-                subprocess.run(["dxc", "-T", "vs_6_0", "-Fo", shaders / "vs.bin", source], check=True)
+            shutil.copyfile(corpus / f"triangle.{fmt}", shaders / "vs.bin")
             for api in (["dx11", "dx12-warm"] if fmt == "dxbc" else ["dx12-warm"]):
+                shutil.copyfile(corpus / f"day.{fmt}", shaders / "ps.bin")
+                for primary, stage, other, skip in (("day", "vs", "triangle", True),
+                                                     ("day", "vs", "prop", False),
+                                                     ("triangle", "ps", "day", True),
+                                                     ("triangle", "ps", "discard", False)):
+                    rule = (f"[FingerprintOverridePair]\nmatch_fingerprint = {tokens[primary + '.' + fmt]}\n"
+                            f"match_{stage}_fingerprint = {tokens[other + '.' + fmt]}\nhandling = skip")
+                    pixels = render(harness, dll, shaders, rule, api)
+                    if pixels["black" if skip else "red"] != 256:
+                        raise AssertionError(f"{api} {fmt} {primary} with {other} got {pixels}")
                 shutil.copyfile(corpus / f"discard.{fmt}", shaders / "ps.bin")
                 early = (f"[FingerprintFixEarly]\nmatch_fingerprint = {tokens['discard.' + fmt]}\n"
                          f"replace_{fmt} = early.{fmt}\n")

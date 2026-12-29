@@ -49,6 +49,7 @@
 #include "dx12/PipelineRegistry.h"
 #include "vk/VkDrawPath.h"
 #include "desktop/Channel.h"
+#include "webui/Config.h"
 #include <chrono>
 #include <mutex>
 #include <atomic>
@@ -104,6 +105,7 @@ static Section CommandListSections[] = {
 // list a section in both lists - put it above if it is a command list section,
 // and in this list if it is not:
 static Section RegularSections[] = {
+	{L"WebUI", true},
 	{L"TextureLayout", true},
 	{L"TexturePolicy", false},
 	{L"Material", true},
@@ -466,6 +468,7 @@ static void ParseIniSectionLine(wstring *wline, wstring *section,
 	std::pair<IniSections::iterator, bool> result = ini_sections.emplace(*section, IniSection{});
 
 	if (!result.second && !allow_duplicate_sections) {
+		WebUI::InvalidateDeclaration(*section);
 		IniWarningW(L"Duplicate section found\n - [%ls]\n", section->c_str());
 		section->clear();
 		return;
@@ -579,6 +582,7 @@ static void ParseIniKeyValLine(wstring *wline, wstring *section,
 		if (first != wline->npos)
 			val = wline->substr(first);
 		else {
+			WebUI::InvalidateDeclaration(*section);
 			IniWarningW(L"No value found for: \"%ls\"\n - [%ls] @ [%ls]\n", wline->c_str(), section->c_str(), ini_namespace->c_str());
 			// Retain explicit empty settings for automatic material selection without overriding valid values.
 			if (!_wcsicmp(section->c_str(), L"Rendering"))
@@ -606,6 +610,7 @@ static void ParseIniKeyValLine(wstring *wline, wstring *section,
 		// we will store it in the section vector structure for the
 		// profile parser to process.
 		if (warn_lines_without_equals) {
+			WebUI::InvalidateDeclaration(*section);
 			IniWarningW(L"Malformed line: \"%ls\"\n - [%ls] @ [%ls]\n", wline->c_str(), section->c_str(), ini_namespace->c_str());
 			return;
 		}
@@ -685,6 +690,7 @@ static void ParseIniText(const wstring &text, const wstring *_ini_namespace, con
 		if (wline[0] == L'[') {
 			if (preamble) {
 				preamble = false;
+				WebUI::NoteOwner(ini_namespace, ini_path);
 				// The namespace can only be renamed in the
 				// preamble, so the path override is final now:
 				if (ini_path != ini_namespace)
@@ -2628,6 +2634,7 @@ static void ParseCommandList(const wchar_t *id,
 		if (entry->ini_namespace == G->user_config && !G->user_config.empty())
 			continue;
 
+		WebUI::InvalidateDeclaration(id);
 		IniWarningW(L"Unrecognised entry: %ls\n - [%ls] @ [%ls]\n", raw_line->c_str(), id, entry->ini_namespace.c_str());
 	}
 
@@ -2775,6 +2782,7 @@ static void ParseConstantsSection()
 
 		CommandListVariable* var = RegisterGlobalVariable(name, &fval, flags);
 		if (!var) {
+			WebUI::InvalidateDeclaration(name);
 			IniWarningW(L"Redeclaration of %ls\n - [Constants] @ [%ls]\n", name.c_str(), ini_namespace->c_str());
 			continue;
 		}
@@ -2896,15 +2904,19 @@ bool IniDx12HashesProvisional()
 
 static constexpr const wchar_t *FingerprintKeys[] = {
 	L"hash", L"hash_dx12", L"hash_vulkan", L"match_mode", L"match_fingerprint",
-	L"match_outputs", L"match_resources", L"match_cb_bytes", L"match_cb_used", L"filter_index", nullptr
+	L"match_outputs", L"match_resources", L"match_cb_bytes", L"match_cb_used", L"filter_index",
+	L"match_vs_fingerprint", L"match_hs_fingerprint", L"match_ds_fingerprint", L"match_gs_fingerprint",
+	L"match_ps_fingerprint", L"map_resources", nullptr
 };
 
-static std::optional<ShaderFingerprint::Selector> ParseFingerprintSelector(const wchar_t *id, const IniSection &section)
+static std::optional<ShaderFingerprint::Selector> ParseFingerprintSelector(const wchar_t *id, const IniSection &section,
+	std::vector<ShaderFingerprint::Selector> *companions = nullptr,
+	std::vector<ShaderFingerprint::Binding> *bindings = nullptr)
 {
 	IniSectionSet seen;
 	for (const auto &line : section.kv_vec) {
 		const auto *key = line.first.c_str();
-		bool selector = !_wcsnicmp(key, L"match_", 6) || !_wcsnicmp(key, L"hash", 4);
+		bool selector = !_wcsnicmp(key, L"match_", 6) || !_wcsnicmp(key, L"hash", 4) || !_wcsnicmp(key, L"map_", 4);
 		bool known = false;
 		for (auto name : FingerprintKeys)
 			if (name && !_wcsicmp(key, name))
@@ -2940,12 +2952,42 @@ static std::optional<ShaderFingerprint::Selector> ParseFingerprintSelector(const
 		if (G->extended_rendering && !dx12_shim && !vk_mods_active && _wcsicmp(key, L"hash"))
 			dx12_hashes_provisional = true;
 	}
-	return ShaderFingerprint::ParseSelector(tokens, value(L"match_mode", "strict"), value(L"match_outputs"),
+	const auto mode = value(L"match_mode", "strict");
+	auto primary = ShaderFingerprint::ParseSelector(tokens, mode, value(L"match_outputs"),
 		value(L"match_resources"), value(L"match_cb_bytes"), value(L"match_cb_used"), hash);
+	if (seen.contains(L"map_resources")) {
+		if (!primary || !bindings || seen.contains(L"filter_index") || !tokens.front().starts_with(ShaderFingerprint::TokenPrefix))
+			return {};
+		auto selected = ShaderFingerprint::SelectBindings(primary->references.front(), value(L"map_resources"));
+		if (!selected)
+			return {};
+		*bindings = std::move(*selected);
+	}
+	constexpr const wchar_t *stages[] = {L"match_vs_fingerprint", L"match_hs_fingerprint",
+		L"match_ds_fingerprint", L"match_gs_fingerprint", L"match_ps_fingerprint"};
+	for (size_t i = 0; i < std::size(stages); ++i) {
+		if (!seen.contains(stages[i]))
+			continue;
+		if (!primary || !companions || seen.contains(L"filter_index"))
+			return {};
+		const auto stage = ShaderFingerprint::Stage(i);
+		auto source = primary->references.front().stage;
+		if (source == ShaderFingerprint::Stage::Compute || source == stage)
+			return {};
+		const auto token = value(stages[i]);
+		auto selector = ShaderFingerprint::ParseSelector({&token, 1}, mode, {}, {}, {}, {}, {});
+		if (!selector || selector->references.front().stage != stage)
+			return {};
+		companions->push_back(std::move(*selector));
+	}
+	return primary;
 }
 
 struct FingerprintCallback {
 	ShaderFingerprint::Mode mode;
+	ShaderFingerprint::Stage stage;
+	std::vector<ShaderFingerprint::Binding> bindings;
+	std::vector<RunLinkedCommandList::Companion> companions;
 	float filter;
 	CommandList pre, post;
 	std::shared_ptr<RunLinkedCommandList> pre_link, post_link;
@@ -3003,13 +3045,21 @@ static void ParseFingerprintSections(std::vector<ShaderFingerprint::Selector> pa
 	for (auto i = ini_sections.lower_bound(prefix); i != end; ++i) {
 		IniSectionScope scope(*i);
 		auto id = i->first.c_str();
-		auto selector = ParseFingerprintSelector(id, i->second);
+		std::vector<ShaderFingerprint::Selector> companions;
+		std::vector<ShaderFingerprint::Binding> bindings;
+		auto selector = ParseFingerprintSelector(id, i->second, &companions, &bindings);
 		if (!selector) {
 			IniWarningW(L"Invalid or unsupported fingerprint selector in [%ls]\n", id);
 			continue;
 		}
 		auto &callback = fingerprint_callbacks.emplace_back();
+		for (auto &companion : companions) {
+			callback.companions.emplace_back(unsigned(companion.references.front().stage), patterns.size());
+			patterns.push_back(std::move(companion));
+		}
 		callback.mode = selector->mode;
+		callback.stage = selector->references.front().stage;
+		callback.bindings = std::move(bindings);
 		callback.filter = GetIniFloat(id, L"filter_index", FLT_MAX, nullptr);
 		ParseCommandList(id, &callback.pre, &callback.post, FingerprintKeys);
 		selectors.push_back(std::move(*selector));
@@ -3129,11 +3179,20 @@ void ShaderRecords::LinkCommands()
 			target.post_command_list.ini_section = target.command_list.ini_section;
 			target.post_command_list.post = true;
 		}
-		auto append = [](CommandList &list, CommandList &source, std::shared_ptr<RunLinkedCommandList> &link) {
+		auto append = [](CommandList &list, CommandList &source, std::shared_ptr<RunLinkedCommandList> &cached,
+				const FingerprintCallback &callback, const std::vector<ShaderFingerprint::SlotMapping> &mappings) {
+			auto link = cached;
 			if (!link) {
 				if (source.noop())
 					return;
 				link = std::make_shared<RunLinkedCommandList>(&source, Source::FingerprintOverride);
+				link->companions = callback.companions;
+				if (mappings.empty())
+					cached = link;
+				else {
+					link->mapped_stage = ShaderFingerprint::StageNames[size_t(callback.stage)].front();
+					link->mappings = mappings;
+				}
 				link->ini_line = L"[" + source.ini_section + L"] run = linked command list";
 			}
 			list.AppendLink(link);
@@ -3146,8 +3205,18 @@ void ShaderRecords::LinkCommands()
 				auto &callback = fingerprint_callbacks[id];
 				if (callback.mode != mode)
 					continue;
-				append(target.command_list, callback.pre, callback.pre_link);
-				append(target.post_command_list, callback.post, callback.post_link);
+				std::vector<ShaderFingerprint::SlotMapping> mappings;
+				if (!callback.bindings.empty()) {
+					auto record = Find(hash, ShaderFingerprint::StageNames[size_t(callback.stage)]);
+					if (!record)
+						continue;
+					auto resolved_slots = ShaderFingerprint::MapBindings(callback.bindings, record->features);
+					if (!resolved_slots)
+						continue;
+					mappings = std::move(*resolved_slots);
+				}
+				append(target.command_list, callback.pre, callback.pre_link, callback, mappings);
+				append(target.post_command_list, callback.post, callback.post_link, callback, mappings);
 				if (callback.filter != FLT_MAX) {
 					conflict |= filter != FLT_MAX && filter != callback.filter;
 					filter = callback.filter;
@@ -4580,6 +4649,7 @@ struct SkinPositionLayout {
 struct SkinPosition {
 	const CustomResource *vertices;
 	SkinPositionLayout layout;
+	bool operator==(const SkinPosition &) const = default;
 };
 
 struct SkinBinding {
@@ -4593,6 +4663,9 @@ struct SkinBinding {
 struct SkinOverrideCommands {
 	std::vector<SkinPosition> positions;
 	std::map<std::pair<const ResourceCopyOperation *, bool>, SkinBinding> bindings;
+	const CustomResource *draw_texcoord = nullptr;
+	const CustomResource *weights = nullptr;
+	bool conflicting_weights = false;
 	unsigned ib_writes = 0, uv_writes = 0;
 	bool vb0_written = false;
 };
@@ -4693,6 +4766,8 @@ static SkinInputs scan_skin_commands(const CommandList &list, SkinInputs inputs,
 	}
 	stack[depth] = &list;
 	bool unconditional = depth == 0 && !list.post;
+	const CustomResource *texcoord = nullptr;
+	bool bound_weights = false;
 	for (size_t i = 0; i < list.commands.size() && !inputs.empty(); ++i) {
 		auto *command = list.commands[i].get();
 		if (const auto *copy = dynamic_cast<const ResourceCopyOperation *>(command)) {
@@ -4709,6 +4784,13 @@ static SkinInputs scan_skin_commands(const CommandList &list, SkinInputs inputs,
 			found->uv_writes += uv;
 			found->vb0_written |= dynamic_slot || (vertex && dst.slot == 0);
 			const auto *source = copy->src.StaticCustomResource();
+			if (dynamic_slot || (vertex && dst.slot == 1))
+				texcoord = !dynamic_slot && is_skin_file_buffer(source) ? source : nullptr;
+			if (dynamic_slot || (vertex && dst.slot == 2)) {
+				bound_weights = !dynamic_slot && is_skin_file_buffer(source);
+				found->conflicting_weights |= !bound_weights || (found->weights && found->weights != source);
+				found->weights = source;
+			}
 			const auto *destination = dst.type == ResourceCopyTargetType::CUSTOM_RESOURCE ? dst.StaticCustomResource() : nullptr;
 			if (index || uv) {
 				int index_count = 0;
@@ -4750,7 +4832,14 @@ static SkinInputs scan_skin_commands(const CommandList &list, SkinInputs inputs,
 						input.vertices = nullptr;
 						input.weights = SkinWeights::UNKNOWN;
 					} else if (dst.slot == 0) {
-						input.vertices = resource;
+						// A shape-key result can replace the base positions without changing
+						// their layout. This proves palette compatibility, not mesh identity.
+						if (input.vertices && source && source->override_type == CustomResourceType::RAW_BUFFER &&
+						    (copy->options & ResourceCopyOptions::UNLESS_NULL) &&
+						    source->filename == input.vertices->filename && source->override_stride == input.vertices->override_stride)
+							input.vertices = source;
+						else
+							input.vertices = resource;
 					} else {
 						input.weights = resource ? SkinWeights::REPLACEMENT : SkinWeights::UNKNOWN;
 					}
@@ -4806,8 +4895,10 @@ static SkinInputs scan_skin_commands(const CommandList &list, SkinInputs inputs,
 			return {};
 		} else if (!dynamic_cast<const SkipCommand *>(command)) {
 			unconditional = false;
-			if (dynamic_cast<const RunCustomShaderCommand *>(command)
-			    || dynamic_cast<const CheckTextureOverrideCommand *>(command)) {
+			const auto *check = dynamic_cast<const CheckTextureOverrideCommand *>(command);
+			if (check && check->target.type == ResourceCopyTargetType::INDEX_BUFFER && texcoord && bound_weights)
+				found->draw_texcoord = texcoord;
+			if (dynamic_cast<const RunCustomShaderCommand *>(command) || check) {
 				++scan.effects;
 				++found->ib_writes;
 				++found->uv_writes;
@@ -4922,11 +5013,19 @@ struct SkinCandidateHash {
 
 static void infer_skin_candidates(const TextureOverrideMap &texture_overrides)
 {
-	if (!G->extended_rendering || Dx12IsD3D11Game())
+	if (!G->extended_rendering)
 		return;
 
+	const bool native = Dx12IsD3D11Game();
 	struct SkinNamespace {
 		std::map<uint32_t, uint32_t> outputs;
+		std::map<const CustomResource *, uint32_t> texcoords;
+		struct Blend {
+			const CustomResource *texcoord;
+			int count, stride;
+			bool palette_only;
+		};
+		std::map<uint32_t, Blend> blends;
 		std::map<uint32_t, std::map<SkinPositionLayout, std::set<wstring, WStringInsensitiveLess>>> positions;
 		std::vector<std::pair<const TextureOverride *, SkinBinding>> bindings;
 	};
@@ -4951,7 +5050,20 @@ static void infer_skin_candidates(const TextureOverrideMap &texture_overrides)
 					inputs.insert(SkinInputState{ nullptr, SkinWeights::UNKNOWN });
 				scan_skin_commands(override.post_command_list, std::move(inputs), &commands, scan);
 			}
-			if (!commands.positions.empty()) {
+			// Branches can retain different resource references at the same weighted draw.
+			if (role == Dx12SkinRole::NONE && commands.draw_texcoord && !commands.conflicting_weights &&
+			    !commands.positions.empty() && !commands.positions.front().layout.native_weights &&
+			    overrides.size() == 1 && !override.has_draw_context_match &&
+			    std::ranges::all_of(commands.positions, [&](const auto &p) { return p == commands.positions.front(); })) {
+				const auto &[vertices, layout] = commands.positions.front();
+				auto &assets = namespaces[ini_sections.at(override.ini_section).ini_namespace];
+				assets.blends.emplace(hash, SkinNamespace::Blend{commands.draw_texcoord, layout.count,
+					vertices->override_stride, vertices->override_type == CustomResourceType::RAW_BUFFER});
+			}
+			std::erase_if(commands.positions, [](const SkinPosition &position) {
+				return position.vertices->override_type == CustomResourceType::RAW_BUFFER;
+			});
+			if (!native && !commands.positions.empty()) {
 				auto &resources = candidates.position_resources[hash];
 				for (const auto &position : commands.positions)
 					if (std::ranges::find(resources, position.vertices) == resources.end())
@@ -4972,13 +5084,45 @@ static void infer_skin_candidates(const TextureOverrideMap &texture_overrides)
 				if (!binding.resource)
 					continue;
 				binding.unconditional &= !commands.vb0_written && (binding.index ? commands.ib_writes : commands.uv_writes) == 1;
+				if (!binding.index && binding.unconditional && overrides.size() == 1 && !override.has_draw_context_match) {
+					auto [uv, unique] = assets.texcoords.emplace(binding.resource, hash);
+					if (!unique)
+						uv->second = 0;
+				}
 				assets.bindings.emplace_back(&override, binding);
 			}
 		}
 	}
 
 	for (const auto &[name, assets] : namespaces) {
-		if (assets.positions.empty() || assets.outputs.empty())
+		if (assets.outputs.empty())
+			continue;
+		// A split UV override identifies the same replacement on the skin and indexed paths.
+		// Require a unique stream-output resize for the exact replacement layout.
+		for (const auto &[blend, binding] : assets.blends) {
+			auto uv = assets.texcoords.find(binding.texcoord);
+			if (uv == assets.texcoords.end() || !uv->second || binding.stride <= 0)
+				continue;
+			const auto count = binding.count;
+			uint32_t output = 0;
+			for (const auto &[hash, bytes] : assets.outputs) {
+				if (bytes != uint64_t(count) * binding.stride || texture_overrides.at(hash).size() != 1 ||
+				    texture_overrides.at(hash).front().override_num_elements != count)
+					continue;
+				if (output) {
+					output = 0;
+					break;
+				}
+				output = hash;
+			}
+			if (output) {
+				SkinBlendOverride match{output, blend, binding.palette_only};
+				auto [entry, added] = G->skin_blend_by_texcoord.emplace(uv->second, match);
+				if (!added && entry->second != match)
+					entry->second = {};
+			}
+		}
+		if (native || assets.positions.empty())
 			continue;
 		std::vector<Dx12SkinCandidate> group;
 		std::unordered_set<Dx12SkinCandidate, SkinCandidateHash> seen;
@@ -5050,6 +5194,7 @@ static void ParseTextureOverrideSections()
 	EnterCriticalSectionPretty(&G->mCriticalSection);
 
 	G->dx12_inferred_skin_candidates.outputs.clear();
+	G->skin_blend_by_texcoord.clear();
 	G->dx12_inferred_skin_candidates.groups.clear();
 	G->dx12_inferred_skin_candidates.position_resources.clear();
 
@@ -6739,6 +6884,9 @@ void LoadConfigFile(bool parallel_shaders)
 
 	DesktopChannelBeginConfigLoad();
 	ParseIniFile(iniFile);
+	// Only the primary INI controls WebUI settings.
+	WebUI::BeginConfig(GetIniBool(L"System", L"enable_web_ui", true, nullptr),
+		GetIniInt(L"System", L"web_ui_idle_seconds", 30, nullptr));
 	InsertBuiltInIniSections();
 
 	// Unbuffered logging to remove need for fflush calls, and r/w access to make it easy
@@ -7247,6 +7395,10 @@ void LoadConfigFile(bool parallel_shaders)
 	// any failed and had their sections erased, but no longer matters.
 	ParseCustomShaderSections(parallel_shaders);
 	ParseExplicitCommandListSections();
+	for (auto it = ini_sections.lower_bound(L"WebUI"), end = prefix_upper_bound(ini_sections, L"WebUI"); it != end; ++it) {
+		IniSectionScope scope(*it);
+		WebUI::ParsePanel(it->first, it->second, ini_section_path(it->second));
+	}
 
 	ParseShaderOverrideSections();
 	std::vector<ShaderFingerprint::Selector> fingerprints;
@@ -7290,6 +7442,7 @@ void LoadConfigFile(bool parallel_shaders)
 	// Every command list is parsed now, so bind flags can be resolved
 	// through chains of custom resource references:
 	PropagateDeferredBindFlags();
+	WebUI::FinishConfig();
 	BuildTextureOverrideDrawMaps();
 
 	LogInfo("\n");

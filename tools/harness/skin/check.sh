@@ -99,7 +99,19 @@ cases="0||bar low
 81|submituv|square||130
 81|partialuv|square||3
 81|conflictinguv|square||8
-81||square||8"
+81||square||8
+83|second splitskin|square||8
+83|reuse_at=6|||5
+83|reuse_at=6|square||8
+84|second twopass|second||8
+85|uv splitskin sharedweights|low second||8
+86|second twopass|square second||8
+87|second twopass rs11|second||8
+88|uv second|moved second||8
+88|second|bar low second||8
+89|uv second|moved second||8
+90|uv second|moved second||8
+91|uv second|moved second||8"
 # Mode 12 is a mod copying so0 where it had more vertices skinned than the
 # game's buffer holds; the copy has to stay within that buffer.
 # Mode 13's shaders read registers the game's root signature has nothing for:
@@ -211,4 +223,5 @@ for life in queuelife queuegone "queuegone rtss" devicelife; do
 		ok=0
 	fi
 done
+python check_analysis.py || ok=0
 [ $ok = 1 ] && echo "CHECK OK" || { echo "CHECK FAILED"; exit 1; }

@@ -86,6 +86,9 @@ All integers are little-endian. A frame is:
   - bit 9 `HUNTING` supports target queries and temporary selection.
   - bit 10 `ANALYSIS` supports bounded frame captures. Query readiness separately.
   - bit 11 `PROFILE` supports bounded Present interval measurements.
+  - bit 12 `TRIGGER_BINDING` supports logical INI key actions on D3D11, D3D12 and Vulkan.
+  - bit 13 `SWEEP_BINDINGS` identifies conditional bindings and incomplete cycle values.
+  - bit 14 `BINDING_RESULT` allows lookup of completed binding operations.
   - Other bits are reserved.
 - **Error** answers the request with the same `request_id`. Codes used in
   version 1:
@@ -178,8 +181,18 @@ changes. A different ID returns `UNKNOWN_TRIAL`.
 | `0x0052` | WatchVars | client to server | `u8 mode`, `str[u16] names` |
 | `0x0053` | WatchVarsReply | server to client | `u8 mode`, `u32 watched_count` |
 | `0x0054` | VarChanged | server to client, `request_id` 0 | `u64 frame`, `u8 source`, `VarChange[u16] changes` |
+| `0x0055` | TriggerBinding | client to server | `u64 id`, `u64 operation`, `u8 action`, `u32 hold_ms`, `i32 expected_index` |
+| `0x0056` | BindingTriggered | server to client | `u64 frame`, `i32 before`, `i32 after`, `bool transitioning` |
+| `0x0057` | GetTriggerBindings | client to server | Same as GetKeyBindings |
+| `0x0058` | TriggerBindingsReply | server to client | Same as KeyBindingsReply with `u64 id` and `bool transitioning` prepended to each binding |
+| `0x0059` | GetSweepBindings | client to server | Same as GetKeyBindings |
+| `0x005A` | SweepBindingsReply | server to client | Same as TriggerBindingsReply with `bool conditional` immediately after `transitioning` |
 
-- Use these messages when HelloReply advertises `KEY_BINDINGS`.
+- Use 0x0059–5A with `SWEEP_BINDINGS`. `conditional` is true if the key or any cycle step has a condition. A variable omitted from any step has an empty cycle value array. Exclude incomplete cycles from sweeps and conditional keys from binding-mode sweeps.
+- Use 0x0050–54 with `KEY_BINDINGS` and 0x0055–58 with `TRIGGER_BINDING`. Binding IDs expire on reload. Discard them on reconnect. The last 128 executed nonzero operation IDs per connection are rejected on retry.
+- Actions are press (1, activate or toggle), next (2), previous (3), hold (4, 1–5000 ms) and release (5). Set hold_ms to zero for all other actions. Set expected_index to -2 to omit the check. Release ignores the index, condition and toggle lock, and applies only to the connection's active logical hold. A physical press takes over the hold. Expiry and disconnect release on the next input pass.
+- With `BINDING_RESULT`, use action check (6) with the original binding and operation IDs, zero hold_ms and expected_index -2. This returns the original `BindingTriggered` for a retained operation without running the listener. `UNKNOWN_OPERATION` means no matching result is available. Binding-mode sweeps require this capability to reconcile lost replies before rollback.
+- An accepted action runs on the next input pass before transition updates. The reported indices describe listener state. Check the binding again to observe final variable values. Timed variable and IniParams transitions set `transitioning`.
 - `KeyBinding` is `str section`, `str ini_path`, `u8 kind` (1 activate, 2 hold, 3 toggle, 4 cycle), `bool active`, `bool condition_met`, `bool toggle_locked`, `str[u8] keys`, `str[u8] back_keys`, `i32 current_index`, `KeyBindingVar[u8] vars`.
 - `KeyBindingVar` is `str name`, `f32 current_value`, `f32[u16] cycle_values`.
 - `WatchVars` modes 0 (off), 1 (key-bound) and 2 (explicit) configure the base watch. With `SHARED_WATCH`, mode 3 adds key-bound variables and up to 512 names of 1–1024 bytes independently of the base watch. Mode 4 with no names removes this addition. The response counts the deduplicated union.
@@ -232,9 +245,16 @@ Use a unique nonzero ID per operation and reuse it only for that operation on th
 - Hunt actions 0–10 are query, begin, enable, disable, next, previous, select, mark, mode, end and clear. Begin enables hunting. Mutations renew a 120-second reservation. Modes 0–2 select skip, original and pink.
 - `targets` is a `u16` count followed by pairs of `u8 kind, u64 value`. Kinds 1–9 are VS, HS, DS, GS, PS, CS, IB, VB and RT. Bit N in `supported` enables kind N. Kind 0 requests a summary. RT IDs are temporary and specific to D3D11. Visited pages start at zero, with up to 256 entries. The set may change between calls.
 - Analyse actions 0–2 are query, begin and cancel. Query ID 0 for supported options and readiness. Bits 0–5 request RT/UAV, depth, textures, CB, VB and IB. Bits 8–10 request DDS, binary buffers and text buffers. Request 1–60 frames, 1–4096 resources and 1–512 MiB of readback. Inclusive one-based draw bounds and the shader hash restrict dumps, with zero disabling each filter.
-- Phases 0–7 are idle, recording, saving, complete, partial, failed, cancelled and external. Only 3–6 are terminal for an owned job. Poll the ID through saving even after cancellation. `resources` counts attempts, `reserved_bytes` measures reservations, and `missing` counts omitted or failed operations. Check `detail` for the reason. Files remain in the relative `directory` under the importer. Only the latest job is retained by the DLL.
+- Bit 25 requests `bindings.jsonl` for selected buffers. Check the query mask before enabling this optional bit. It is removed before applying frame analysis flags. The file has an independent 8 MiB limit and is written in the saving phase. Exhaustion or write failure marks the capture partial.
+- Bit 26 requests `commands.jsonl` with a separate 16 MiB and 100,000 event budget. Only matched draws are linked. Frame analysis runs the interpreter and can disable compiled command paths. This is a trace of capture-time behavior.
+- Version 1 defines commands once with `id`, `section` and `text`. Each execution starts with one or more links carrying the same `execution`, `count` and original draw `outcome`. Each link names a `frame`, `draw` and `mod` flag. Links are followed by exactly `count` events in execution order. Events carry `definition`, one-based `parent` (zero at the root), `depth`, `post` and optional `result`, `slot` or assigned `value`. Conditions record their actual boolean result. A binding may be requested, staged on a shim or cache, or issued to the context. Those events do not establish the final GPU state. Use binding observations separately. DX11 mod subdraws share their parent draw's execution.
+- Every binding row has `version` 1. Layout definitions precede their uses and carry a positive `layout` ID and `elements` with semantic, index, slot, format, byte offset, class and step. Buffer rows carry `frame`, `draw`, logical `slot`, `kind` (cb, vb, ib or ssbo), `bytes`, `source_offset` and `dump_offset`. Optional fields are `stride`, `layout`, `format`, `topology`, `space`, `binding` and `dynamic_offset`. Frame and draw use the shader record coordinates. DX11 dumps start at the resource base. DX12 and Vulkan dumps start at the captured view. Use only `dump_offset` when reading files. Vulkan `space` means descriptor set and `source_offset` already includes the dynamic offset. DX12 CBVs use register space zero and do not expose GPU addresses. A binding row does not guarantee a successful readback.
+- Bit 27 requests the [configured capture parent](frame-analysis.md#capture-location). Set it on begin only when the ID 0 query advertises it. With this bit, `directory` is the absolute path of the capture folder. Validate its parent against the local `[Hunting] analyse_directory` setting at capture start and check the timestamp and request ID in the folder name before reading files. Without the bit the DLL saves directly under the importer and returns only the folder name.
+- Phases 0–7 are idle, recording, saving, complete, partial, failed, cancelled and external. Only 3–6 are terminal for an owned job. Poll the ID through saving even after cancellation. `resources` counts attempts, `reserved_bytes` measures reservations, and `missing` counts omitted or failed operations. Check `detail` for the reason. Only the latest job is retained by the DLL.
 
 Desktop keeps the frame returned by begin as the Present boundary that armed the capture. The frame on later status replies identifies the most recent phase change. Draw numbers in logs are capture-relative. Recorded command order cannot establish when the GPU displayed an image.
+
+For recognized D3D12 skinning dispatches, `log.txt` includes an indented `skinning` line with `vertex_count`, `vertex_stride` in bytes and available eight-digit hexadecimal hashes. `virtual_vlr_hash` describes the stream output, `virtual_blend_hash` identifies virtual vb2 and `virtual_position_hash` identifies virtual vb0. When vb0 uses an alias, `original_position_hash` gives the unaliased hash if known. These fields use existing upload and matching data without requesting a readback. The cs-t0 and cs-t1 lines retain the original SRV bindings.
 
 On D3D11, only the swap chain driving the channel advances the recording. The capture includes draws from its immediate context, including draws for other swap chains sharing that context. Releasing the driving swap chain or transferring control to another chain cancels a recording. A capture already in the saving phase continues.
 
@@ -249,6 +269,12 @@ During a Desktop capture, D3D11 copies mapped data and D3D12 and Vulkan resolve 
 - Sample fields are u64 frame, u64 interval ns, u32 observed draw scopes, u16 largest render category (0 absent), u64 category ns. The first Present primes the clock. Frame numbers identify interval ends.
 - Metric fields are u8 kind (0 render, 1 worker, 2 counter, 3 command section self time, 4 GPU, 5 GPU idle after waits), u16 category, string name, u64 count, u64 total ns and u64 bytes. Match categories within one report. CPU scope totals are inclusive wall time unless marked self. Shader cache hits require `[Logging] shader_cache_stats=1`.
 - Detailed mode temporarily uses spike instrumentation. Up to eight extra Presents allow delayed GPU reports to arrive. D3D11 measures frame actions before Present. D3D12 and Vulkan report available queue work. Missing reports are unknown. Work on multiple queues may overlap. Only existing wait hooks can measure their waits.
+
+### GPU fault records
+
+With `[Desktop] channel = 1` the DLL retains the latest incident per backend in the importer folder. The files are `desktop_gpu_fault_dx11.bin`, `desktop_gpu_fault_dx12.bin` and `desktop_gpu_fault_vk.bin`. A normal launch leaves them intact. An ASCII header `XXMI_GPU_FAULT 1 <pid> <UTC FILETIME ticks> <diagnostic bytes>` ends with LF. A nonzero length includes a complete v1 DiagnosticsReply frame with request ID zero (32 KiB budget). The remaining bytes contain up to 64 KiB of report text. Diagnostics are best effort. A process exit can interrupt the report.
+
+D3D11 uses `[Logging] gpu_watch` for fence markers and reports recovery when progress resumes. Aftermath is optional. D3D12 records device removal with DRED details when available. Vulkan records device loss, including available checkpoints and D3D12 translation details even when the general Vulkan dump is off. Only the text and diagnostic frame belong to this format. Binary driver dumps remain separate.
 
 ### Picking
 

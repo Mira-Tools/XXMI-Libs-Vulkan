@@ -169,7 +169,11 @@ struct ForeignQueue {
 	std::deque<Retired> retired;
 	// Not referenced, each is in retired with the same value: what its
 	// lists use of our resources until it is done with them, see game_uses
-	std::deque<Retired> uses;
+	struct Use {
+		IUnknown *object;
+		UINT64 fence, order;
+	};
+	std::deque<Use> uses;
 	// The value of our own fence it was last made to wait for
 	UINT64 waited = 0;
 	// Whether the queue is unordered, the frame until which
@@ -219,7 +223,8 @@ static void end_game_uses(const std::vector<IUnknown*> *pins, UINT GameUses::*ki
 		end_game_use(object, kind);
 }
 
-static bool game_list_uses(IUnknown *object, const Dx12GraphicsCommandList *list = nullptr)
+static bool game_list_uses(IUnknown *object, const Dx12GraphicsCommandList *list = nullptr,
+	ID3D12CommandQueue *reader = nullptr)
 {
 	auto found = game_uses.find(object);
 	if (found == game_uses.end())
@@ -232,15 +237,33 @@ static bool game_list_uses(IUnknown *object, const Dx12GraphicsCommandList *list
 	for (ForeignQueue *foreign : foreign_queues) {
 		if (!foreign->uses.empty())
 			reclaim_foreign_pins(foreign);
+		if (!reader)
+			continue;
+		if (std::find(foreign->unsignalled.begin(), foreign->unsignalled.end(), object) != foreign->unsignalled.end())
+			return true;
+		const auto &uses = foreign->uses;
+		if (uses.empty())
+			continue;
+		// A wait can cover this resource but precede a later, unrelated submission.
+		const bool ordered = !foreign->gone && !foreign->unordered;
+		if (ordered && Dx12QueueAfter(reader, foreign->queue, uses.back().order))
+			continue;
+		auto last = std::find_if(uses.rbegin(), uses.rend(), [object](const auto &use) { return use.object == object; });
+		if (last != uses.rend() && (!ordered || last->order == uses.back().order ||
+		    !Dx12QueueAfter(reader, foreign->queue, last->order)))
+			return true;
 	}
+	if (reader)
+		return false;
 	found = game_uses.find(object);
 	return found != game_uses.end() && found->second.foreign;
 }
 
-static bool pending_game_write(IUnknown *object, const Dx12GraphicsCommandList *list = nullptr)
+static bool pending_game_write(IUnknown *object, const Dx12GraphicsCommandList *list = nullptr,
+	ID3D12CommandQueue *reader = nullptr)
 {
 	auto found = game_uses.find(object);
-	return found != game_uses.end() && found->second.written && game_list_uses(object, list);
+	return found != game_uses.end() && found->second.written && game_list_uses(object, list, reader);
 }
 
 static CRITICAL_SECTION shim_lock;
@@ -2010,8 +2033,9 @@ static bool signal_foreign_queue(ForeignQueue *foreign)
 		foreign->retry_signal_after = GetTickCount64() + FOREIGN_SIGNAL_RETRY_MS;
 		return false;
 	}
+	const UINT64 order = Dx12QueueExecutes(foreign->queue);
 	for (IUnknown *object : foreign->unsignalled) {
-		foreign->uses.push_back({object, foreign->signalled});
+		foreign->uses.push_back({object, foreign->signalled, order});
 		foreign->retired.push_back({object, foreign->signalled});
 	}
 	foreign->unsignalled.clear();
@@ -3029,12 +3053,22 @@ static void pin_game_read(Dx12GraphicsCommandList *list, ID3D12Resource *resourc
 
 bool Dx12ShimUseOnGameList(ShimResource *resource, Dx12GraphicsCommandList *list)
 {
-	if (ShimNative() || !resource->resource || resource->foreign || pending_game_write(resource->resource, list)
+	if (ShimNative() || !resource->resource || resource->foreign || pending_game_write(resource->resource, list, shim.queue)
 	    || !prepare_transition(resource, false, false, nullptr, true))
 		return false;
 	Dx12ShimSetState(resource, D3D12_RESOURCE_STATE_COMMON);
 	pin_game_read(list, resource->resource);
 	return true;
+}
+
+bool Dx12GameListResources::ReuseDepthCopy(const ShimTexture2D *source, const ShimResource *destination) const
+{
+	const auto &copy = list->mDepthCopy;
+	return copy.source && copy.source == source->dhash_source && copy.serial == source->dhash_serial
+		&& copy.destination == destination->resource && copy.version == destination->version
+		&& !destination->incomplete_count && !ShimNotReady(destination)
+		&& destination->game_write_frame == (UINT64)G->frame_no.load() + 1
+		&& !game_list_uses(copy.destination, list);
 }
 
 // A saved ref is a weak key. Only a binding or a transition on this recording
@@ -3075,6 +3109,8 @@ ID3D12Resource *Dx12GameListResources::TransitionGameTexture(ID3D11Resource *tex
 		if (before[plane] < 0)
 			return nullptr;
 	}
+	if (state == D3D12_RESOURCE_STATE_DEPTH_WRITE)
+		list->mDepthCopy.Invalidate(native);
 	accesses.push_back({native, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, state});
 	if (!resource->present_queue)
 		Dx12ShimPin(list, native);
@@ -3153,9 +3189,21 @@ bool Dx12GameListResources::TransitionResource(ShimResource *backing, UINT subre
 {
 	auto *resource = backing->resource;
 	const bool promote = read_only(state) && !(backing->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
-	for (const auto &access : accesses) {
-		if (access.resource == resource && access.subresource == subresource)
-			return access.state == state || (promote && !access.restore_common);
+	for (auto &access : accesses) {
+		if (access.resource != resource || access.subresource != subresource)
+			continue;
+		if (access.state == state || (promote && !access.restore_common))
+			return true;
+		// A read-only DSV plane can also be sampled by the draw.
+		if (!(access.state & D3D12_RESOURCE_STATE_DEPTH_READ) || !read_only(state))
+			return false;
+		if ((access.state & state) != state) {
+			D3D12_RESOURCE_BARRIER barrier = {};
+			barrier.Transition = { resource, subresource, access.state, access.state | state };
+			list->mOrig->ResourceBarrier(1, &barrier);
+			access.state |= state;
+		}
+		return true;
 	}
 
 	if (!promote) {
@@ -3196,15 +3244,18 @@ bool Dx12GameListResources::TransitionView(const ShimView *view, D3D12_RESOURCE_
 	if (is_buffer(resource))
 		return Transition(resource, state);
 	const auto &range = view->range;
+	if (view->read_only_planes && !(range.planes & ~view->read_only_planes))
+		state = D3D12_RESOURCE_STATE_DEPTH_READ;
 	if (!range.planes || !range.slices || !range.mips || !Prepare(resource, state, false))
 		return false;
 	for (UINT plane = 0; plane < ShimPlaneCount(resource); plane++) {
 		if (!(range.planes & (1u << plane)))
 			continue;
+		const auto plane_state = view->read_only_planes & (1u << plane) ? D3D12_RESOURCE_STATE_DEPTH_READ : state;
 		for (UINT slice = range.slice; slice < range.slice + range.slices; slice++) {
 			UINT first = plane * texture_plane_size(resource) + slice * resource->desc.MipLevels + range.mip;
 			for (UINT mip = 0; mip < range.mips; mip++)
-				if (!TransitionResource(resource, first + mip, state))
+				if (!TransitionResource(resource, first + mip, plane_state))
 					return false;
 		}
 	}
@@ -4036,6 +4087,7 @@ bool Dx12ShimCreate(Dx12Device *device, Dx12CommandQueue *queue, bool hardware_a
 	if (FAILED(fence_hr)
 	    || FAILED(shim.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&allocator.allocator)))
 	    || FAILED(shim.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.allocator, NULL, IID_PPV_ARGS(&shim_list)))) {
+		Dx12CheckDeviceRemoval(shim.device);
 		Dx12LogInfo("*** Failed to create the command list for mods, they will not be applied\n");
 		Dx12EventNote("*** The engine cannot be set up on the D3D12 device: no fence or command list for the mods, the device gives 0x%x "
 			"(attempt %u of %u)", shim.device->GetDeviceRemovedReason(), attempts, ATTEMPTS);
@@ -4070,6 +4122,7 @@ bool Dx12ShimCreate(Dx12Device *device, Dx12CommandQueue *queue, bool hardware_a
 	// Everything from here on finds the device through this
 	dx12_shim = &shim;
 	if (!Dx12ShimPipelineInit()) {
+		Dx12CheckDeviceRemoval(shim.device);
 		dx12_shim = NULL;
 		// With what was made above in place, which is not made twice
 		attempts = ATTEMPTS;

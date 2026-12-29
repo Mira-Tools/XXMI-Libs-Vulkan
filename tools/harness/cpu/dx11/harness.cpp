@@ -141,10 +141,17 @@ static FARPROC WINAPI user32_test_proc(HMODULE module, LPCSTR name)
 	return GetProcAddress(module, name);
 }
 static BOOL WINAPI my_GetCursorPos(POINT *p) { p->x = 200; p->y = 150; return TRUE; }
+enum class CursorState { Visible, Hidden, Confined };
+static std::atomic<CursorState> cursor_state{CursorState::Visible};
+static BOOL WINAPI my_GetClipCursor(RECT *clip)
+{
+	*clip = cursor_state == CursorState::Confined ? RECT{200, 150, 201, 151} : RECT{0, 0, 1920, 1080};
+	return TRUE;
+}
 static BOOL WINAPI my_GetCursorInfo(CURSORINFO *info)
 {
-	info->flags = CURSOR_SHOWING;
-	info->hCursor = NULL;
+	info->flags = cursor_state == CursorState::Hidden ? 0 : CURSOR_SHOWING;
+	info->hCursor = getenv("XH_VISIBLE") ? LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)) : nullptr;
 	info->ptScreenPos.x = 200;
 	info->ptScreenPos.y = 150;
 	return TRUE;
@@ -232,6 +239,7 @@ static void patch_imports(HMODULE module, bool clock, bool user32_test)
 		{ "GetTickCount64", my_GetTickCount64, true },
 		{ "GetCursorPos", my_GetCursorPos, true },
 		{ "GetCursorInfo", my_GetCursorInfo, true },
+		{ "GetClipCursor", my_GetClipCursor, true, true },
 		{ "GetAsyncKeyState", my_GetAsyncKeyState, false },
 		{ "GetForegroundWindow", my_GetForegroundWindow, false },
 		{ "GetProcAddress", user32_test ? user32_test_proc : nullptr, false },
@@ -284,6 +292,7 @@ struct Object {
 	std::string name;
 	std::vector<Mesh> meshes;
 	std::vector<Hashed> vb[3], textures, cbs;
+	Hashed output;
 	std::vector<std::vector<int>> keys;
 	ID3D11Buffer *pool;
 	bool made;
@@ -373,6 +382,7 @@ static bool load_scene(const char *path)
 			if (!strcmp(word, "vb0")) objects.back().vb[0].push_back(h);
 			else if (!strcmp(word, "vb1")) objects.back().vb[1].push_back(h);
 			else if (!strcmp(word, "vb2") || !strcmp(word, "vb3")) objects.back().vb[2].push_back(h);
+			else if (!strcmp(word, "so0")) objects.back().output = h;
 			else if (!strcmp(word, "tex")) objects.back().textures.push_back(h);
 			else if (!strcmp(word, "cb")) objects.back().cbs.push_back(h);
 		}
@@ -477,6 +487,9 @@ static void make_object(Object &o)
 			// old size would not fill)
 			h.buffer = h.count ? forged_empty_buffer(h.hash, 1000 * strides[slot], D3D11_BIND_VERTEX_BUFFER) :
 				forged_buffer(h.hash, 1000 * strides[slot], D3D11_BIND_VERTEX_BUFFER);
+	if (o.output.hash)
+		o.output.buffer = forged_empty_buffer(o.output.hash, o.output.count * strides[0],
+			D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_STREAM_OUTPUT | D3D11_BIND_SHADER_RESOURCE);
 	for (Hashed &h : o.textures)
 		h.view = forged_texture(h.hash);
 	for (Hashed &h : o.cbs)
@@ -493,6 +506,7 @@ static void release_object(Object &o)
 	for (Mesh &m : o.meshes)
 		if (m.buffer) { m.buffer->Release(); m.buffer = NULL; }
 	if (o.pool) { o.pool->Release(); o.pool = NULL; }
+	if (o.output.buffer) { o.output.buffer->Release(); o.output.buffer = NULL; }
 	for (int slot = 0; slot < 3; slot++)
 		for (Hashed &h : o.vb[slot])
 			if (h.buffer) { h.buffer->Release(); h.buffer = NULL; }
@@ -945,7 +959,13 @@ static void frame(const std::vector<int> &on_screen, int passes, int ui_draws)
 		Object &o = objects[index];
 		for (UINT v = 0; v < o.variants; v++) {
 			bind_object(o, v, frame_index + v, true);
+			if (o.output.buffer) {
+				UINT offset = 0;
+				ctx->SOSetTargets(1, &o.output.buffer, &offset);
+			}
 			draw_plain(36);
+			if (o.output.buffer)
+				ctx->SOSetTargets(0, nullptr, nullptr);
 		}
 	}
 
@@ -1173,22 +1193,31 @@ static int check_contracts(ID3D11Device5 *device5, ID3D11DeviceContext4 *context
 
 static LRESULT CALLBACK window_proc(HWND w, UINT message, WPARAM wp, LPARAM lp)
 {
+	if (message >= WM_MOUSEFIRST && message <= WM_MOUSELAST && getenv("XH_VISIBLE"))
+		return 0x188;
 	return DefWindowProcW(w, message, wp, lp);
 }
 
 static bool archive_closed_analysis(const wchar_t *destination)
 {
 	WIN32_FIND_DATAW entry;
-	HANDLE search = FindFirstFileW(L"FrameAnalysis-*", &entry);
+	std::wstring folder = L"FrameAnalysis\\";
+	HANDLE search = FindFirstFileW((folder + L"FrameAnalysis-*").c_str(), &entry);
+	if (search == INVALID_HANDLE_VALUE) {
+		// Reference DLLs before analyse_directory write beside the DLL.
+		folder.clear();
+		search = FindFirstFileW(L"FrameAnalysis-*", &entry);
+	}
 	if (search == INVALID_HANDLE_VALUE)
 		return false;
 	FindClose(search);
-	std::wstring path = std::wstring(entry.cFileName) + L"\\log.txt";
+	folder += entry.cFileName;
+	std::wstring path = folder + L"\\log.txt";
 	HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
 	if (file == INVALID_HANDLE_VALUE)
 		return false;
 	CloseHandle(file);
-	return MoveFileW(entry.cFileName, destination) != FALSE;
+	return MoveFileW(folder.c_str(), destination) != FALSE;
 }
 
 int main(int argc, char **argv)
@@ -1421,12 +1450,48 @@ int main(int argc, char **argv)
 		CHECK(present(), "initial Present");
 		puts("Ready for input");
 		unsigned key, milliseconds;
-		while (scanf("%u %u", &key, &milliseconds) == 2) {
+		char line[4096];
+		while (fgets(line, sizeof(line), stdin)) {
+			if (!strncmp(line, "webui ", 6)) {
+				if (!strncmp(line + 6, "cursor ", 7)) {
+					if (!strcmp(line + 13, "hidden\n"))
+						cursor_state = CursorState::Hidden;
+					else if (!strcmp(line + 13, "confined\n"))
+						cursor_state = CursorState::Confined;
+					else if (!strcmp(line + 13, "visible\n"))
+						cursor_state = CursorState::Visible;
+					else
+						return 1;
+					continue;
+				}
+				UINT message, keys;
+				int x, y;
+				if (sscanf(line + 6, "pointer %u %d %d %u", &message, &x, &y, &keys) == 4) {
+					POINT p{x, y};
+					if (message == WM_MOUSEWHEEL)
+						ClientToScreen(window, &p);
+					auto result = SendMessageW(window, message, keys, MAKELPARAM(p.x, p.y));
+					printf("{\"passed\":%d}\n", result == 0x188);
+					continue;
+				}
+				auto query = reinterpret_cast<const char *(*)(const char *)>(GetProcAddress(lib, "WebUIProbe"));
+				if (!query)
+					return 1;
+				puts(query(line + 6));
+				continue;
+			}
+			if (sscanf(line, "%u %u", &key, &milliseconds) != 2)
+				break;
 			if (key >= std::size(key_down))
 				return 1;
 			std::fill(std::begin(key_down), std::end(key_down), false);
 			key_down[key] = key != 0;
 			virtual_us += uint64_t(milliseconds) * 1000;
+			MSG message;
+			while (PeekMessageW(&message, nullptr, 0, 0, PM_REMOVE)) {
+				TranslateMessage(&message);
+				DispatchMessageW(&message);
+			}
 			CHECK(present(), "input Present");
 			puts("Presented input");
 		}

@@ -30,6 +30,7 @@
 #include "dx12/ShimDevice.h"
 #include "BindingProxy.h"
 #include "desktop/Channel.h"
+#include "desktop/Commands.h"
 
 #include <algorithm>
 #include <immintrin.h>
@@ -709,10 +710,16 @@ void HackerContext::UpdateDeferredShaderGeneration()
 	// still the one to decide under the lock:
 	mDeferredShaderGeneration = G->deferred_shader_generation;
 	if (ShaderRecords::enabled.load(std::memory_order_relaxed) && !IsDx12ShimContext()) {
-		if (mCurrentVertexShaderHandle && !mCurrentVertexShader)
-			mCurrentVertexShader = LookupShaderHandle(mCurrentVertexShaderHandle.Get())->hash;
-		if (mCurrentPixelShaderHandle && !mCurrentPixelShader)
-			mCurrentPixelShader = LookupShaderHandle(mCurrentPixelShaderHandle.Get())->hash;
+		auto restore = [&](const auto &handle, UINT64 &hash) {
+			if (handle && !hash)
+				hash = LookupShaderHandle(handle.Get())->hash;
+		};
+		restore(mCurrentVertexShaderHandle, mCurrentVertexShader);
+		restore(mCurrentHullShaderHandle, mCurrentHullShader);
+		restore(mCurrentDomainShaderHandle, mCurrentDomainShader);
+		restore(mCurrentGeometryShaderHandle, mCurrentGeometryShader);
+		restore(mCurrentPixelShaderHandle, mCurrentPixelShader);
+		restore(mCurrentComputeShaderHandle, mCurrentComputeShader);
 	}
 	mVertexShaderDeferredPending = true;
 	mHullShaderDeferredPending = true;
@@ -869,7 +876,7 @@ void HackerContext::DeferredShaderReplacementBeforeDraw()
 
 void HackerContext::DeferredShaderReplacementBeforeDispatch()
 {
-	if (!shader_regex_d3d_groups)
+	if (!shader_regex_d3d_groups && !ShaderRecords::fixes && mDeferredShaderGeneration == G->deferred_shader_generation)
 		return;
 
 	UpdateDeferredShaderGeneration();
@@ -1311,6 +1318,8 @@ void HackerContext::GetShaderHashes(UINT64 hashes[5])
 
 void HackerContext::AfterDraw(DrawContext &data)
 {
+	if (G->analyse_frame && DesktopAnalysis::commands && !IsDx12ShimContext())
+		DesktopAnalysis::commands->Outcome(data.call_info.skip ? "skipped" : "issued");
 	int i;
 	Profiling::State profiling_state;
 	Profiling::Spike::Scope spike(Profiling::Spike::DRAW_POST);
@@ -2312,6 +2321,8 @@ bool HackerContext::BeforeDispatch(DispatchContext *context)
 		return true;
 	}
 
+	if (ShaderRecords::pending.load(std::memory_order_acquire) && !IsDx12ShimContext())
+		ShaderRecords::LinkCommands();
 	DeferredShaderReplacementBeforeDispatch();
 
 	// Override settings?
@@ -2368,7 +2379,10 @@ STDMETHODIMP_(void) HackerContext::Dispatch(THIS_
 {
 	DispatchContext context{ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ};
 
-	if (BeforeDispatch(&context))
+	const bool ran = BeforeDispatch(&context);
+	if (G->analyse_frame && DesktopAnalysis::commands)
+		DesktopAnalysis::commands->Outcome(ran ? "issued" : "skipped");
+	if (ran)
 		mOrigContext1->Dispatch(ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ);
 	else
 		Profiling::skipped_draw_calls++;
@@ -2384,7 +2398,10 @@ STDMETHODIMP_(void) HackerContext::DispatchIndirect(THIS_
 {
 	DispatchContext context{&pBufferForArgs, AlignedByteOffsetForArgs};
 
-	if (BeforeDispatch(&context))
+	const bool ran = BeforeDispatch(&context);
+	if (G->analyse_frame && DesktopAnalysis::commands)
+		DesktopAnalysis::commands->Outcome(ran ? "issued" : "skipped");
+	if (ran)
 		mOrigContext1->DispatchIndirect(pBufferForArgs, AlignedByteOffsetForArgs);
 	else
 		Profiling::skipped_draw_calls++;

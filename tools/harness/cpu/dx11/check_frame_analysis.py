@@ -1,6 +1,7 @@
 """Run after build.bat with the reference and candidate d3d11.dll paths."""
 import argparse
 import difflib
+import os
 from itertools import islice
 from pathlib import Path
 import re
@@ -17,18 +18,21 @@ DEPENDENCIES = COMMON.parents[2] / "Dependencies"
 FRAMES = 12
 
 
-def prepare(directory, dll, level, hunting, options="", *, spike_threshold=0, fingerprints=False):
+def prepare(directory, dll, level, hunting, options="", *, spike_threshold=0, fingerprints=False,
+            capture_parent=None):
     directory.mkdir()
     shutil.copy2(dll, directory / "d3d11.dll")
     for library in ("d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll", "SPIRV-Tools-shared.dll"):
         shutil.copy2(DEPENDENCIES / library, directory)
-    shutil.copy2(HERE / "bin" / "harness.exe", directory)
+    shutil.copy2(os.environ.get("XXMI_DX11_HARNESS", HERE / "bin" / "harness.exe"), directory / "harness.exe")
+    capture = [] if capture_parent is None else [
+        "Hunting.analyse_frame=NO_VK_F24", f"Hunting.analyse_directory={capture_parent.as_posix()}"]
     subprocess.run([sys.executable, COMMON / "make_ini.py", directory / "d3dx.ini",
                     "Loader.target=harness.exe", "Loader.require_admin=false",
                     "System.config_initialization_delay=-1", "System.check_foreground_window=0",
                     f"Logging.log_level={level}", f"Logging.spike_log_threshold={spike_threshold}",
                     f"Hunting.hunting={hunting}", f"Hunting.capture_shader_fingerprints={int(fingerprints)}",
-                    f"Hunting.analyse_options={options}", "Hunting.verbose_overlay=0"], check=True)
+                    f"Hunting.analyse_options={options}", "Hunting.verbose_overlay=0", *capture], check=True)
 
 
 def run(directory, arguments, output):
@@ -65,7 +69,7 @@ def replay(directory, case):
                     "warmup=2", "scenery=3", "materials=3", "passes=2", "ui=2", "text=0-11"], "run.txt")
     results = {name: (directory / name).read_text().splitlines() for name in ("frames.txt", "trace.txt")}
     assert len(results["frames.txt"]) == FRAMES and all(int(row.split()[5]) > 0 for row in results["frames.txt"])
-    assert results["trace.txt"] and not list(directory.glob("FrameAnalysis-*"))
+    assert results["trace.txt"] and not list(directory.rglob("FrameAnalysis-*"))
     results["trace.txt"] = normalize_pointers(results["trace.txt"])
     threads = {}
     results["trace.txt"] = [re.sub(r"(?<= thread )\d+$", lambda m: threads.setdefault(m[0], f"tid{len(threads)}"), line)
@@ -125,9 +129,34 @@ def main():
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--bench-pairs", type=int, default=0)
     args = parser.parse_args()
-    root = Path(tempfile.mkdtemp(prefix="fa-", dir=HERE / "bin"))
-    print(root, flush=True)
+    with tempfile.TemporaryDirectory(prefix="fa-") as temp:
+        root = Path(temp)
+        try:
+            check(root, args)
+        except Exception:
+            try:
+                diagnostics = Path(tempfile.mkdtemp(prefix="fa-failure-"))
+                print(f"Frame analysis diagnostics: {diagnostics}", file=sys.stderr, flush=True)
+                for log in root.rglob("*.txt"):
+                    target = diagnostics / log.relative_to(root)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    log.replace(target)
+            except OSError as error:
+                print(f"Could not preserve all diagnostics: {error}", file=sys.stderr)
+            raise
+
+
+def check(root, args):
     dlls = (args.reference.resolve(), args.candidate.resolve())
+    for name, parent, option in (("nested", Path("Dumps/Frames"), ""), ("shared", root / "External", "share_dupes")):
+        directory = root / name
+        prepare(directory, dlls[1], "disabled", 1, f"dump_cb buf {option}", capture_parent=parent)
+        run(directory, ["warp", "frames=7", "warmup=2", "scenery=3", "materials=3"], "run.txt")
+        capture, = (directory / parent).glob("FrameAnalysis-*")
+        deduped = capture.parent / "FrameAnalysisDeduped" if option else capture / "deduped"
+        buffer = next(capture.glob("*.buf"))
+        assert any(buffer.samefile(path) for path in deduped.iterdir()), buffer
+
     # A wait during DLL teardown can outlive the spike profiler's caller table.
     shutdown = root / "spike-shutdown"
     prepare(shutdown, dlls[1], "disabled", 2, spike_threshold=1)
@@ -144,7 +173,6 @@ def main():
         print(case, {name: len(lines) for name, lines in runs[0].items()}, flush=True)
     if args.bench_pairs:
         bench(root, dlls, args.bench_pairs)
-    shutil.rmtree(root)
 
 
 if __name__ == "__main__":

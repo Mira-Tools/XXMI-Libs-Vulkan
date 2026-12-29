@@ -1,4 +1,5 @@
 #pragma once
+#include "../../ShaderFingerprint/TextureAccess.h"
 
 #include <array>
 #include <map>
@@ -109,6 +110,22 @@ struct DxilVertexFetch {
 	std::optional<Masked> masked;
 };
 
+struct DxilSignature {
+	struct Element {
+		BYTE start, rows, column, width, interpolation;
+	};
+	std::map<UINT, Element> inputs, outputs;
+};
+
+struct DxilStageInfo {
+	uint64_t execution = 0;
+	struct Uav {
+		UINT space, reg, dimension, component;
+		bool coherent, ordered;
+	};
+	std::vector<Uav> uavs;
+};
+
 struct Dx12DxilResources {
 	bool complete = true;
 	bool early_depth_stencil = false;
@@ -118,6 +135,10 @@ struct Dx12DxilResources {
 	std::shared_ptr<const std::vector<DxilRayQuery>> queries;
 	std::vector<Dx12DxilCBuffer> cbuffers;
 	std::vector<Dx12DxilStructuredBuffer> structured;
+	struct RawBuffer {
+		UINT space, reg;
+	};
+	std::vector<RawBuffer> raw_srvs;
 	std::array<BYTE, 128> srv_dimensions{};
 	std::array<BYTE, 128> srv_component_types{};
 	std::array<BYTE, 128> srv_sample_counts{};
@@ -126,8 +147,28 @@ struct Dx12DxilResources {
 	DxilTargetIds target_ids;
 };
 
-// Reads sizes and strides from the DXIL part of the container. PSV0 omits them.
-bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result, bool *no_heap_handles, bool trace_rays = false);
+struct DxilTextureAccess {
+	struct Range {
+		UINT space, first, count;
+	};
+	std::map<std::pair<UINT, UINT>, Range> ranges;
+	std::array<uint32_t, 128> reads{};
+	ShaderFingerprint::TextureAccess access;
+};
 
-// LLVM instruction records below 256, binary operators from 256, DX intrinsics from 512.
-bool Dx12ReadDxilOperations(std::span<const BYTE> program, std::vector<uint32_t> &operations);
+// Reads sizes and strides from the DXIL part of the container. PSV0 omits them.
+bool Dx12ReadDxilResources(std::span<const BYTE> data, Dx12DxilResources *result, bool *no_heap_handles, bool trace_rays = false,
+	DxilInputRows *output_rows = nullptr, DxilStageInfo *stage = nullptr, DxilSignature *signature = nullptr,
+	DxilTextureAccess *textures = nullptr);
+
+enum class DxilNumber { Unknown, Integer, Floating };
+
+struct DxilInstructionSink {
+	virtual void literal(uint64_t id, uint32_t bits) = 0;
+	virtual void instruction(uint64_t result, std::span<const uint64_t> record, DxilNumber number) = 0;
+	virtual void intrinsic(uint64_t result, uint32_t op, std::span<const uint64_t> args, UINT texture) = 0;
+};
+
+// LLVM instruction records below 256, floating-point binary operators from 256, DX intrinsics from 512.
+bool Dx12ReadDxilOperations(std::span<const BYTE> program, std::vector<uint32_t> &operations, uint64_t &access,
+	const Dx12DxilResources &bindings, DxilTextureAccess &textures, DxilInstructionSink *sink);

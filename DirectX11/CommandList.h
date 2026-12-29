@@ -1,7 +1,10 @@
 #pragma once
 
+#include "../ShaderFingerprint/Match.h"
+
 #include <memory>
 #include <wrl/client.h>
+#include <optional>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -131,6 +134,7 @@ struct PresentInput {
 
 class CommandListState {
 public:
+	const class RunLinkedCommandList *binding_scope = nullptr;
 	const PixelSlotMap *pixel_slots = nullptr;
 	unsigned resolve_srv_range(wchar_t stage, unsigned first, unsigned count) const;
 	const struct ShaderBindings *material_shader = nullptr;
@@ -167,6 +171,7 @@ public:
 	// being cleared, etc.
 	ResourceCopyTarget *this_target;
 	const TextureOverride *texture_override = nullptr;
+	uint32_t checked_texcoord = 0;
 	ID3D11Resource **resource;
 	ID3D11View *view;
 	bool view_resource_pending = false;
@@ -295,6 +300,7 @@ enum class VariableFlags {
 	GLOBAL          = 0x00000001,
 	PERSIST         = 0x00000002,
 	LOCKED          = 0x00000004,
+	LOCAL_PRE_INITIALIZER = 0x00000008,
 	INVALID         = (signed)0xffffffff,
 };
 SENSIBLE_ENUM(VariableFlags);
@@ -359,6 +365,8 @@ extern VariableWriteLog *variable_write_log;
 // While set as well, the variables written by commands that only the
 // presentation pass runs (CommandListPass), which it keeps rather than undo
 extern std::vector<float*> *variable_keep_log;
+using ParamKeepLog = std::vector<std::pair<int, float DirectX::XMFLOAT4::*>>;
+extern ParamKeepLog *param_keep_log;
 extern unsigned presentation_owned_depth;
 // While set, every write of a variable notes what it held as well, whoever
 // writes it and whatever variable_write_log is: for dx12/PresentPass.cpp, which
@@ -587,6 +595,14 @@ public:
 // whatever it is you are using it for.
 class RunLinkedCommandList : public CommandListCommand {
 public:
+	struct Companion {
+		unsigned stage;
+		size_t selector;
+	};
+	std::vector<Companion> companions;
+	wchar_t mapped_stage = 0;
+	std::vector<ShaderFingerprint::SlotMapping> mappings;
+	bool scoped() const { return !companions.empty() || !mappings.empty(); }
 	enum class Source { ShaderRegex, FingerprintRegex, FingerprintOverride };
 	CommandList *link;
 	Source source;
@@ -2271,7 +2287,7 @@ public:
 // op is NULL when that branch makes no assignment at all:
 // a missing else leaves the current binding, the same as unless_null.
 struct ConditionalSlotBranch {
-	CommandListExpression *condition;
+	class IfCommand *condition;
 	std::shared_ptr<ResourceCopyOperation> op;
 };
 
@@ -2288,7 +2304,7 @@ public:
 	BatchDirection direction = BatchDirection::Bind;
 	std::vector<ConditionalSlotBranch> branches;
 	// The chain this was folded from, held for two reasons:
-	// `branches` points into its CommandListExpressions,
+	// `branches` borrows the original conditions,
 	// and an operation left out of a batch goes back in as the chain itself:
 	std::shared_ptr<CommandListCommand> source_if;
 
@@ -3199,7 +3215,7 @@ bool CommandListPaletteRange(CommandList *list, const PaletteDeclaration::Inputs
 // An assignment that changes nothing while what it assigns to has the value
 // already
 struct CommandListCheckedAssignment {
-	// The global variable assigned to, or NULL for the ini param below
+	// The variable assigned to, or NULL for the ini param below
 	CommandListVariable *var;
 	int param_idx;
 	float DirectX::XMFLOAT4::*param_component;
@@ -3218,6 +3234,7 @@ struct CommandListCheckedAssignment {
 // The slots a command list may run checktextureoverride on, see
 // CommandListOnlyChecksTextureOverrides():
 struct CommandListCheckedSlots {
+	bool dx12_graphics;
 	// Each expression has two bits (true, false). A slot keeps only the bits
 	// common to all paths that check it, including calls from other lists.
 	using Conditions = uint16_t;
@@ -3259,9 +3276,9 @@ struct CommandListCheckedSlots {
 // effect: the D3D12 and Vulkan draw paths use this to skip draws of the game.
 // Frame analysis dumps count as nothing, which the caller has to make sure of.
 //
-// A local variable given a value that comes of the draw alone counts as
-// nothing too. One the list reads before giving it a value in the same run is
-// left as the last run that was not skipped had it.
+// A local declared with a pre initializer can be recomputed on the next
+// invocation. Other locals can carry a value across draws and need the
+// same assignment checks as globals.
 bool CommandListOnlyChecksTextureOverrides(CommandList *command_list, CommandListCheckedSlots *slots, unsigned depth = 0);
 void RunResourceCommandList(HackerDevice *mHackerDevice,
 		HackerContext *mHackerContext,

@@ -1,8 +1,10 @@
 #pragma once
+#include "TextureAccess.h"
 
 #include "../DirectX11/ShaderDeclarations.h"
 #include "../DirectX11/vk/SpirvLayout.h"
 
+#include <array>
 #include <compare>
 #include <cstdint>
 #include <optional>
@@ -13,8 +15,16 @@
 
 namespace ShaderFingerprint {
 
+constexpr size_t MaxInstructions = 4096;
+constexpr size_t MaxComputeInstructions = 8192;
+
 enum class Format : uint8_t { DXBC, DXIL, SPIRV };
 enum class Stage : uint8_t { Vertex, Hull, Domain, Geometry, Pixel, Compute };
+inline constexpr std::string_view StageNames[] = {"vs", "hs", "ds", "gs", "ps", "cs"};
+constexpr bool requires_execution(Stage stage)
+{
+	return stage != Stage::Vertex && stage != Stage::Pixel;
+}
 enum class Scalar : uint8_t { Unknown, Float, Signed, Unsigned };
 // DXBC and DXIL use the same interpolation mode numbers.
 enum class Interpolation : uint8_t {
@@ -32,6 +42,14 @@ struct Interface {
 	uint8_t active = 0;
 	Interpolation interpolation = Interpolation::Undefined;
 	auto operator<=>(const Interface &) const = default;
+};
+
+// Only remove registers occupied exclusively by builtins. Explicit location gaps remain significant.
+class VaryingLocations {
+	uint32_t builtins = 0;
+public:
+	explicit VaryingLocations(std::span<const Interface> fields);
+	uint32_t operator()(uint32_t location) const;
 };
 
 struct Resource {
@@ -57,6 +75,23 @@ struct Resource {
 	auto operator<=>(const Resource &) const = default;
 };
 
+struct ResourceUse {
+	Kind kind;
+	// Descriptor coordinates identify the declaration. Slot is the XXMI command index.
+	// Reads pack sample/gather and direct load counts in the low and high halves.
+	uint32_t space, binding, slot, reads;
+	uint64_t outputs = 0;
+	bool operator==(const ResourceUse &) const = default;
+};
+
+struct Semantics {
+	uint64_t coordinates = 0, branches = 0, predicates = 0, outputs = 0;
+	uint64_t family_outputs = 0;
+	uint32_t loads = 0, input_channels = 0;
+	std::array<uint64_t, 8> colors{};
+	bool operator==(const Semantics &) const = default;
+};
+
 struct Features {
 	Format format;
 	Stage stage;
@@ -67,6 +102,12 @@ struct Features {
 	uint32_t discards = 0;
 	bool resources_known = true;
 	bool specialized = false;
+	uint64_t execution = 0;
+	uint64_t access = 0;
+	TextureAccess textures;
+	uint64_t texel_addresses = 0;
+	std::vector<ResourceUse> uses;
+	Semantics semantics;
 	bool operator==(const Features &) const = default;
 };
 

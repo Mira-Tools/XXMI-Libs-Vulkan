@@ -27,6 +27,7 @@
 #include "../vk/VkDrawPath.h"
 #include "../vk/shim/VkShimBridge.h"
 #include "../desktop/Channel.h"
+#include "../webui/Runtime.h"
 
 // Frame actions are run for one swap chain at a time, the first one that
 // presents. Another only gets its turn when that one is gone.
@@ -76,6 +77,7 @@ void FramePresenterResized()
 void FramePresenterReleased(FramePresenter *presenter)
 {
 	if (presenting == presenter) {
+		presenter->window.retire();
 		FramePresenterResized();
 		CurrentTransition.deferred_commands.clear();
 		timeline = {};
@@ -87,6 +89,7 @@ void FramePresenterReleased(FramePresenter *presenter)
 void FramePresenterReplaced(FramePresenter *old, FramePresenter *replacement)
 {
 	if (presenting == old) {
+		old->window.retire();
 		FramePresenterResized();
 		presenting = replacement;
 	}
@@ -307,9 +310,12 @@ static bool frame_input_actions(HackerDevice *device)
 
 	CriticalSectionGuard(&G->mCriticalSection);
 	new_event = DispatchInputEvents(device);
+	if (desktop_channel_enabled)
+		new_event |= DesktopChannelInput(device);
 
 	CurrentTransition.UpdatePresets(device);
 	CurrentTransition.UpdateTransitions(device);
+	new_event |= WebUI::Frame(device, presenting->window, dx12_mods_disabled);
 	return new_event;
 }
 
@@ -676,6 +682,7 @@ static void presentation_pass(bool picture)
 	static PoolUndoLog pools;
 	static CustomResourceUndoLog resources, resources_kept;
 	static std::vector<float*> keep;
+	static ParamKeepLog keep_params;
 	static std::vector<PresentationResource> keep_resources;
 	static std::vector<std::pair<float*, float>> kept;
 	static std::vector<DirectX::XMFLOAT4> params_kept;
@@ -703,6 +710,7 @@ static void presentation_pass(bool picture)
 	writes.clear();
 	pools.clear();
 	keep.clear();
+	keep_params.clear();
 	keep_resources.clear();
 	kept.clear();
 	pool_undo_epoch++;
@@ -770,6 +778,7 @@ static void presentation_pass(bool picture)
 	CommandListFrame pre = snapshot.pre, post = snapshot.post;
 	pre.limit_frame = post.limit_frame = presentation_serial;
 	variable_keep_log = first ? &keep : NULL;
+	param_keep_log = first ? &keep_params : nullptr;
 	custom_resource_keep_log = first ? &keep_resources : NULL;
 	// Without a picture there is no buffer of the swap chain either
 	const bool boundary_commands_before = boundary_commands;
@@ -789,6 +798,7 @@ static void presentation_pass(bool picture)
 	boundary_commands = boundary_commands_before;
 	no_picture = false;
 	variable_keep_log = NULL;
+	param_keep_log = nullptr;
 	custom_resource_keep_log = NULL;
 	variable_write_log = NULL;
 	pool_undo_log = NULL;
@@ -833,6 +843,8 @@ static void presentation_pass(bool picture)
 		}
 	}
 	ReleaseCustomResourceStates(resources);
+	for (auto [index, component] : keep_params)
+		params_kept[index].*component = G->iniParams[index].*component;
 	set_params(params_kept);
 	command_list_trace_step = "as a command that only the pictures run left it in [Present] for the first picture of the frame, which is kept";
 	for (auto &variable : kept) {

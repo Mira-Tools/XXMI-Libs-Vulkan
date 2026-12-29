@@ -119,7 +119,7 @@ struct D3D11Chain {
 	X(GetPhysicalDeviceSurfaceFormatsKHR) X(GetPhysicalDeviceSurfacePresentModesKHR) X(GetPhysicalDeviceProperties) X(EnumerateDeviceExtensionProperties)
 
 #define DEVICE_FUNCS(X) \
-	X(CreateQueryPool) X(DestroyQueryPool) X(CmdResetQueryPool) X(CmdBeginQuery) X(CmdEndQuery) \
+	X(CreateQueryPool) X(DestroyQueryPool) X(GetQueryPoolResults) X(CmdResetQueryPool) X(CmdBeginQuery) X(CmdEndQuery) \
 	X(DestroyDevice) X(GetDeviceQueue) X(CreateSwapchainKHR) X(DestroySwapchainKHR) X(GetSwapchainImagesKHR) \
 	X(AcquireNextImageKHR) X(QueuePresentKHR) X(CreateImageView) X(DestroyImageView) X(CreateRenderPass) \
 	X(DestroyRenderPass) X(CreateFramebuffer) X(DestroyFramebuffer) X(CreateShaderModule) X(DestroyShaderModule) \
@@ -273,7 +273,7 @@ int main(int argc, char **argv)
 	bool bind2 = false, vb2 = false;
 	// --tail: after the draws of the mesh, its first 3 indices are drawn
 	// with the vertex and index buffers still bound
-	bool tail = false, occlusion = false, dynamic_blend = false;
+	bool transfer = false, tail = false, occlusion = false, dynamic_blend = false;
 	bool unused_blend = false, compatible_pass = false, red_only = false;
 	bool round_up_last = false;
 	// --gpufilled: the GPU fills that buffer with vkCmdCopyBuffer just before
@@ -290,7 +290,7 @@ int main(int argc, char **argv)
 	// of one twice its size with two levels, as texture streaming makes a
 	// texture without its top level
 	bool lowmip = false, bc5_fixture = false, bc_color_fixture = false, bc6h_fixture = false, material_array = false, material_pair = false;
-	bool material_secondary = false, extra_target = false;
+	bool material_secondary = false, extra_target = false, material_srgb = false;
 	bool staged_signal = false, submit2_fixture = false, khr_instance = false, mip_order = false, block_copy = false;
 	bool aux_queue = false, split_present = false, extra_signal = false, relay_signal = false;
 	bool inline_refresh = false, refresh_fixture = false, discard_refresh = false, partial_fixture = false, tiled_fixture = false, discard_mip = false;
@@ -453,6 +453,8 @@ int main(int argc, char **argv)
 			vb2 = true;
 		else if (!strcmp(argv[i], "--occlusion"))
 			occlusion = true;
+		else if (!strcmp(argv[i], "--transfer"))
+			transfer = true;
 		else if (!strcmp(argv[i], "--tail"))
 			tail = true;
 		else if (!strcmp(argv[i], "--dynamic-blend"))
@@ -511,6 +513,8 @@ int main(int argc, char **argv)
 			lowmip = true;
 		else if (!strcmp(argv[i], "--material-pair"))
 			material_pair = true;
+		else if (!strcmp(argv[i], "--material-srgb"))
+			material_srgb = material_pair = true;
 		else if (!strcmp(argv[i], "--material-array"))
 			material_array = true;
 		else if (!strcmp(argv[i], "--material-secondary"))
@@ -1088,7 +1092,7 @@ int main(int argc, char **argv)
 	set_bindings[0].descriptorCount = 1;
 	set_bindings[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 	set_bindings[1].binding = 2;
-	set_bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	set_bindings[1].descriptorType = transfer ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
 	set_bindings[1].descriptorCount = 1;
 	set_bindings[1].stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
 	set_layout_info.bindingCount = 2;
@@ -1116,7 +1120,7 @@ int main(int argc, char **argv)
 
 	const uint32_t extra_sets = reset_sets > 0 ? (uint32_t)reset_sets : 0;
 	VkDescriptorPoolSize pool_size[4] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1 + extra_sets },
-		{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1 + extra_sets }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, texture_count - 1 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 1 } };
+		{ set_bindings[1].descriptorType, 1 + extra_sets }, { VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, texture_count - 1 }, { VK_DESCRIPTOR_TYPE_SAMPLER, 1 } };
 	VkDescriptorPoolCreateInfo descriptor_pool_info = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
 	VkDescriptorPool descriptor_pool;
 	descriptor_pool_info.maxSets = 2 + extra_sets;
@@ -1321,7 +1325,7 @@ int main(int argc, char **argv)
 	// Zero handle types require no external memory.
 	VkExternalMemoryBufferCreateInfo local_memory = { VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO };
 	VkBuffer pool_buffer = make_buffer(bigpool ? 48 << 20 : 16 << 20, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT
-		| VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+		| VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | (transfer ? 0 : VK_BUFFER_USAGE_STORAGE_BUFFER_BIT)
 		| (pool_transfer ? VK_BUFFER_USAGE_TRANSFER_SRC_BIT : 0),
 		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &pool_memory, pool_no_transfer ? &local_memory : nullptr);
 	VkDeviceSize pool_ib = 256, pool_vb = 272;
@@ -1384,9 +1388,11 @@ int main(int argc, char **argv)
 		texture_info.extent = {8, 8, 1};
 		texture_info.mipLevels = 2;
 	}
-	texture_info.arrayLayers = 1;
+	texture_info.arrayLayers = material_srgb ? 2 : 1;
 	texture_info.samples = VK_SAMPLE_COUNT_1_BIT;
 	texture_info.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+	if (material_srgb)
+		texture_info.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
 	texture = make_image(texture_info, &texture_memory);
 	texture_view_info.image = texture;
 	texture_view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -1535,15 +1541,18 @@ int main(int argc, char **argv)
 	if (standin) {
 		texture_writes[2] = texture_writes[0];
 		texture_writes[2].dstBinding = 3;
-	} else if (material_array) {
+	} else if (material_array || material_srgb) {
 		auto array_view = texture_view_info;
-		array_view.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+		if (material_srgb)
+			array_view.format = VK_FORMAT_R8G8B8A8_SRGB;
+		else
+			array_view.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
 		CHECK(vk.CreateImageView(device, &array_view, NULL, &array_image.imageView));
 	}
 	if (material_array || material_pair) {
 		texture_writes[2] = texture_writes[0];
 		texture_writes[2].dstBinding = 5;
-		if (material_array)
+		if (material_array || material_srgb)
 			texture_writes[2].pImageInfo = &array_image;
 	}
 	vk.UpdateDescriptorSets(device, texture_count, texture_writes, 0, NULL);
@@ -1631,6 +1640,8 @@ int main(int argc, char **argv)
 	constants[22] = 9;
 	// tint[2], which the colour of a vertex is multiplied by
 	constants[24] = constants[25] = constants[26] = constants[27] = 1;
+	if (transfer)
+		constants[12] = constants[13] = constants[14] = 0;
 	memcpy((char*)pool_mapped + 2048 + 4096, constants, sizeof(constants));
 
 	// Four bones at 16384. The shader adds the second to the colour, which
@@ -1647,7 +1658,9 @@ int main(int argc, char **argv)
 	bones_write.dstSet = descriptor_set;
 	bones_write.dstBinding = 2;
 	bones_write.descriptorCount = 1;
-	bones_write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+	bones_write.descriptorType = set_bindings[1].descriptorType;
+	if (transfer)
+		bones_info = { pool_buffer, constants_info.offset + constants_offset, 64 };
 	bones_write.pBufferInfo = &bones_info;
 	vk.UpdateDescriptorSets(device, 1, &bones_write, 0, NULL);
 
@@ -2656,6 +2669,11 @@ int main(int argc, char **argv)
 	}
 
 	vk.DeviceWaitIdle(device);
+	if (queries) {
+		uint64_t samples = 0;
+		CHECK(vk.GetQueryPoolResults(device, queries, 0, 1, sizeof(samples), &samples, sizeof(samples), VK_QUERY_RESULT_64_BIT));
+		printf("occlusion samples %llu\n", (unsigned long long)samples);
+	}
 	if (efmi_pipeline) {
 		vk.DestroyPipeline(device, efmi_pipeline, NULL);
 		vk.DestroyPipelineLayout(device, efmi_layout, NULL);
@@ -2670,7 +2688,7 @@ int main(int argc, char **argv)
 	vk.DestroyBuffer(device, pool_buffer, NULL);
 	vk.FreeMemory(device, pool_memory, NULL);
 	vk.DestroySampler(device, sampler, NULL);
-	if (material_array)
+	if (material_array || material_srgb)
 		vk.DestroyImageView(device, array_image.imageView, NULL);
 	vk.DestroyImageView(device, texture_view, NULL);
 	vk.DestroyImage(device, texture, NULL);

@@ -5,6 +5,20 @@ does, without a game. Each folder builds its own program, makes a run folder
 with the DLL to test, and has a check script that exits with 1 when a check
 fails.
 
+For isolated frame analysis and shader record checks, set `XXMI_DX11_HARNESS`
+to the WARP harness executable. `shader-scope/check_hunting.py` accepts
+`XXMI_DX12_HARNESS` and `XXMI_VK_HARNESS` for the corresponding executables.
+Keep the Vulkan SPIR-V fixtures in `vk/bin`. Set `XXMI_HARNESS_RELEASE` to
+the release directory for hunting and shader fingerprint checks.
+
+The DX11 Desktop channel check requests `bindings.jsonl` and `commands.jsonl`.
+It checks the constant buffer window across Present and a nested command list.
+For Vulkan on a D3D12 presenter, request one frame through the Desktop channel
+while the harness draws continuously. Check that the capture contains commands
+even if a present precedes the first recorded draw. Match the frame and draw
+numbers in the metadata to `log.txt`. Check each reported missing descriptor
+against the shader and the descriptor set layout.
+
 For memory comparisons, set `Logging.log_level=info` and
 `Logging.resource_memory_stats=1` before startup. Compare the same scene and
 frame numbers. Local usage and budget are process estimates from DXGI or
@@ -394,7 +408,10 @@ one per slot; the batch time remains inclusive of descriptor and image lookup.
 - `check.sh`: runs each mode of `make_mod.py` with its `skin.exe` arguments
   and compares which spots are drawn, and for mode 13 their colour, with a
   fixed list. A D3D12 debug layer error also fails the mode. It then runs
-  `queuelife`, `queuegone` and `devicelife`.
+  `queuelife`, `queuegone`, `devicelife` and `check_analysis.py`.
+- `check_analysis.py`: checks log-only D3D12 skinning captures with two meshes.
+  A direct Blend draw supersedes an inferred Position in mode 55 and retains
+  an explicitly grouped Position in mode 82.
 - `try.sh <mode> [frames] [args]`: runs one mode.
 - `skin.exe fault_at=N` in a run folder made with
   `Rendering.dx12_debug_layer=0 Rendering.dx12_dred=1`: a page fault at frame

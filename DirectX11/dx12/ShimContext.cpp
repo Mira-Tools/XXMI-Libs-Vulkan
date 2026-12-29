@@ -118,6 +118,7 @@ void STDMETHODCALLTYPE ShimContext::ClearState()
 	for (ShimStageState &stage : mState->stages) {
 		assign(stage.shader, (ID3D11DeviceChild*)NULL);
 		stage.shader_unbound = false;
+		stage.cb_unbound = 0;
 		while (_BitScanForward(&bit, stage.cb_mask)) {
 			stage.cb_mask &= stage.cb_mask - 1;
 			assign(stage.cbs[bit], (ID3D11Buffer*)NULL);
@@ -217,7 +218,8 @@ void ShimContext::SetConstantBuffers(Dx12ShaderStage stage, UINT start, UINT cou
 		auto *buffer = buffers ? buffers[i] : nullptr;
 		const UINT offset = first ? first[i] : 0;
 		const UINT count_in_constants = constants ? constants[i] : 0;
-		if (state->cbs[start + i] == buffer && state->cb_first[start + i] == offset &&
+		const UINT bit = 1u << (start + i);
+		if (state->cbs[start + i] == buffer && (buffer || (state->cb_unbound & bit)) && state->cb_first[start + i] == offset &&
 				state->cb_count[start + i] == count_in_constants)
 			continue;
 		mChanged = true;
@@ -225,10 +227,15 @@ void ShimContext::SetConstantBuffers(Dx12ShaderStage stage, UINT start, UINT cou
 		assign(state->cbs[start + i], buffer);
 		state->cb_first[start + i] = offset;
 		state->cb_count[start + i] = count_in_constants;
-		if (state->cbs[start + i])
-			state->cb_mask |= 1u << (start + i);
-		else
-			state->cb_mask &= ~(1u << (start + i));
+		if (buffer) {
+			state->cb_mask |= bit;
+			state->cb_unbound &= ~bit;
+		} else if (state->cb_mask & bit) {
+			// Removing an override reveals the game's binding to subsequent command lists.
+			state->cb_mask &= ~bit;
+		} else {
+			state->cb_unbound |= bit;
+		}
 	}
 }
 
@@ -243,7 +250,7 @@ void ShimContext::GetConstantBuffers(Dx12ShaderStage stage, UINT start, UINT cou
 	for (i = 0; i < count; i++) {
 		slot = start + i;
 		buffer = slot < SHIM_CBV_SLOTS ? state->cbs[slot] : NULL;
-		if (!buffer && slot < SHIM_CBV_SLOTS && Dx12InDrawScope())
+		if (!buffer && slot < SHIM_CBV_SLOTS && !(state->cb_unbound & (1u << slot)) && Dx12InDrawScope())
 			buffer = Dx12ScopeConstantBuffer(stage, slot);
 		if (buffers)
 			get(buffer, &buffers[i]);
@@ -553,9 +560,14 @@ ID3D11Resource *ShimContext::BorrowDx12PixelResource(UINT slot)
 
 bool ShimContext::ReadGameConstant(Dx12ShaderStage stage, UINT slot, UINT byte_offset, void *data, UINT bytes)
 {
-	if (slot >= SHIM_CBV_SLOTS)
+	const auto &bindings = mState->stages[stage];
+	if (slot >= SHIM_CBV_SLOTS || (bindings.cb_unbound & (1u << slot)))
 		return false;
-	return Dx12ScopeReadConstant(stage, slot, byte_offset, mState->stages[stage].cbs[slot], data, bytes);
+	const UINT count = bindings.cb_count[slot];
+	if (count && (UINT64)byte_offset + bytes > UINT64(count) * 16)
+		return false;
+	const UINT64 start = UINT64(bindings.cb_first[slot]) * 16 + byte_offset;
+	return start <= UINT_MAX && Dx12ScopeReadConstant(stage, slot, UINT(start), bindings.cbs[slot], data, bytes);
 }
 
 ID3D11Buffer *ShimContext::BorrowVertexBuffer(UINT slot, UINT *stride, UINT *offset)
@@ -913,7 +925,7 @@ bool ShimContext::DrawApart(bool indexed, UINT count, UINT instances, UINT start
 	for (i = 0; i < ARRAYSIZE(stages); i++) {
 		ShimStageState *stage = &mState->stages[stages[i]];
 		const ShimShader *shader = ShimShaderOf(stage->shader);
-		UINT mask = shader ? shader->cbv_used : 0;
+		UINT mask = shader ? shader->cbv_used & ~stage->cb_unbound : 0;
 
 		for (; mask; mask &= mask - 1) {
 			slot = std::countr_zero(mask);
@@ -1011,7 +1023,7 @@ void ShimContext::RecordDispatch(UINT x, UINT y, UINT z)
 		UINT64 uavs = 0;
 		UINT cbs = 0, slot;
 
-		for (UINT mask = shader->cbv_used; mask; mask &= mask - 1) {
+		for (UINT mask = shader->cbv_used & ~stage->cb_unbound; mask; mask &= mask - 1) {
 			slot = std::countr_zero(mask);
 			if (!stage->cbs[slot] && (stage->cbs[slot] = Dx12ScopeConstantBuffer(DX12_STAGE_CS, slot)))
 				cbs |= 1u << slot;
@@ -1692,6 +1704,14 @@ void STDMETHODCALLTYPE ShimContext::CopyResource(ID3D11Resource *pDstResource, I
 		const auto &a = src->desc;
 		const auto &b = dst->desc;
 		Dx12GameListResources resources(game);
+		const auto *depth = src->foreign && src->dimension == D3D11_RESOURCE_DIMENSION_TEXTURE2D
+			&& (a.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) && !game->mRays.predicated
+			? static_cast<ShimTexture2D*>(pSrcResource) : nullptr;
+		if (depth && resources.ReuseDepthCopy(depth, dst)) {
+			if (Profiling::Spike::threshold.load(std::memory_order_relaxed))
+				Profiling::Spike::depth_copies_reused.fetch_add(1, std::memory_order_relaxed);
+			return;
+		}
 		ID3D12Resource *source = nullptr;
 		if (!dst->foreign && a.Dimension == b.Dimension && a.Width == b.Width && a.Height == b.Height &&
 		    a.MipLevels == b.MipLevels && a.DepthOrArraySize == b.DepthOrArraySize && a.SampleDesc.Count == b.SampleDesc.Count &&
@@ -1709,6 +1729,8 @@ void STDMETHODCALLTYPE ShimContext::CopyResource(ID3D11Resource *pDstResource, I
 		}
 		game->mOrig->CopyResource(dst->resource, source);
 		resources.CommitWrites();
+		if (depth && game->mState.has_depth_stencil && game->mState.depth_stencil.resource == source)
+			game->mDepthCopy = {source, dst->resource, depth->dhash_serial, dst->version};
 		dst->set_texture_incomplete(false);
 		return;
 	}

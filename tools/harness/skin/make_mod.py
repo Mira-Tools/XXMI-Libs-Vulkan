@@ -50,6 +50,10 @@
 # Modes 76–79 select a palette range, animate game bones, chain a vertex-dependent transform,
 # or reject a shader whose input is larger than the game view.
 # Mode 80 matches a stream output to the draw and skins with the D3D11 bone rows.
+# Mode 82 uses mode 22's explicit Position but issues the draw from Blend.
+# Modes 83 and 84 hide one mesh by its original position buffer.
+# Mode 85 combines a position skip with a replacement identified by its UV stream.
+# Mode 86 restricts the skip to the original vertex count at dispatch.
 import os, struct, sys
 out, mode = sys.argv[1], int(sys.argv[2])
 bone_mode = mode if 76 <= mode <= 79 else None
@@ -71,6 +75,25 @@ if candidate_fanout:
 elif decoration_with_pending_skin or nonindexed_caller or retry_pending_skin_draw:
     mode = 23
 os.makedirs(out, exist_ok=True)
+if mode in (83, 84, 85, 86, 87):
+    position = '5e00b291' if mode == 83 else 'b96ad156'
+    with open(os.path.join(out, 'hide.ini'), 'w') as f:
+        f.write(f'[TextureOverridePosition]\nhash = {position}\nhandling = skip\n')
+        if mode == 87:
+            f.write('''
+[ShaderRegexSkinCount]
+shader_model = vs_5_0
+if DRAW_TYPE == 1 && @so0
+    if vs-cb0->Uint(0) == 300 && cs-cb0->Uint(0) == 300 && vs-cb0->Uint(4) == -1
+        checktextureoverride = vb0
+    endif
+endif
+''')
+        if mode == 86:
+            f.write('match_vertex_count = 300\n')
+    if mode != 85:
+        sys.exit(0)
+    mode = 81
 GX, GY = 30, 30
 pos, blend, ib = bytearray(), bytearray(), bytearray()
 for y in range(GY):
@@ -471,7 +494,14 @@ type = Buffer
 stride = 40
 ''')
 
-if mode in (5, 6, 7, 8, 9, 10, 11, 16, 18, 22, 23) or 27 <= mode <= 58:
+# A dynamic UV check separates the two fixed vb2 checks in mode 91 so they
+# exercise the single-command cache instead of mode 89's batch.
+blend_checks = {
+    89: ('vb2', 'vb1', 'vb2'),
+    90: ('vb[1]', 'vb[2]'),
+    91: ('vb2', 'vb[1]', 'vb2'),
+}
+if mode in (5, 6, 7, 8, 9, 10, 11, 16, 18, 22, 23, 82, 88) or mode in blend_checks or 27 <= mode <= 58:
     def crc32c(b):
         c = 0xffffffff
         for x in b:
@@ -482,13 +512,14 @@ if mode in (5, 6, 7, 8, 9, 10, 11, 16, 18, 22, 23) or 27 <= mode <= 58:
     GAME_GX, GAME_GY = 20, 15
     GAME_VERTICES = GAME_GX * GAME_GY
     vlr = crc32c(struct.pack('<6I', GAME_VERTICES * 40, 0, 0x19, 0, 0, 0))
+    blend_section = '\n[TextureOverrideSkinBlend]\nhash = 69bfccb7\n'
     ini = open(os.path.join(out, 'skin.ini')).read()
     _, rest = ini.split('[TextureOverrideSkinIB]', 1)
     open(os.path.join(out, 'skin.ini'), 'w').write(f'''[TextureOverrideSkinPosition]
 hash = 0badf00d
 handling = skip
 vb0 = ResourceSkinPosition
-vb2 = ResourceSkinBlend
+{blend_section if mode == 82 else ''}vb2 = ResourceSkinBlend
 draw = {V}, 0
 
 [TextureOverrideSkinTexcoord]
@@ -496,6 +527,69 @@ hash = 0badf00e
 
 [TextureOverrideSkinVertexLimitRaise]
 hash = {vlr:08x}
+
+[TextureOverrideSkinIB]''' + rest)
+
+if mode == 88 or mode in blend_checks:
+    uv_hash = crc32c(bytes(GAME_VERTICES * 4) + struct.pack('<6I', GAME_VERTICES * 4, 0, 1, 0, 0, 0))
+    with open(os.path.join(out, 'uv.buf'), 'wb') as f:
+        f.write(bytes(V * 4))
+    with open(os.path.join(out, 'shifted.buf'), 'wb') as f:
+        for vertex in struct.iter_unpack('<10f', pos):
+            f.write(struct.pack('<10f', vertex[0] + 0.4, *vertex[1:]))
+    with open(os.path.join(out, 'skin.ini'), 'w') as f:
+        if mode in blend_checks:
+            f.write('''[ShaderRegexSkin]
+shader_model = vs_5_0
+checktextureoverride = vb0
+if DRAW_TYPE == 2 || DRAW_TYPE == 4
+''')
+            for slot in blend_checks[mode]:
+                f.write(f'    checktextureoverride = {slot}\n')
+            f.write('''    checktextureoverride = ib
+else
+    checktextureoverride = vb2
+endif
+
+''')
+        f.write(f'''[Constants]
+global $output
+
+[TextureOverrideWeights]
+hash = 0badf00d
+handling = skip
+if DRAW_TYPE == 2 || DRAW_TYPE == 4
+    if @vb0 == $output
+        vb0 = ResourceShifted
+    endif
+    vb1 = ResourceSkinUV
+    vb2 = ResourceSkinBlend
+    checktextureoverride = ib
+elif DRAW_TYPE == 1
+    $output = @so0
+    vb0 = ResourceSkinPosition
+    vb2 = ResourceSkinBlend
+    draw = {V}, 0
+endif
+
+[TextureOverrideUV]
+hash = {uv_hash:08x}
+vb1 = ResourceSkinUV
+
+[TextureOverrideOutput]
+hash = {vlr:08x}
+override_byte_stride = 40
+override_vertex_count = {V}
+
+[ResourceSkinUV]
+type = Buffer
+stride = 4
+filename = uv.buf
+
+[ResourceShifted]
+type = Buffer
+stride = 40
+filename = shifted.buf
 
 [TextureOverrideSkinIB]''' + rest)
 
@@ -887,9 +981,11 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 ''')
 
-if mode == 22:
+if mode in (22, 82):
     path = os.path.join(out, 'skin.ini')
-    ini = open(path).read() + '\n[TextureOverrideSkinBlend]\nhash = 69bfccb7\n'
+    ini = open(path).read()
+    if mode == 22:
+        ini += blend_section
     for suffix, number, role in (
         ('VertexLimitRaise', '039', 'output'),
         ('Position', '001', 'position'),

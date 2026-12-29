@@ -1,5 +1,6 @@
 #include "../ShaderRecords.h"
 #include "Analysis.h"
+#include "Commands.h"
 #include "Channel.h"
 
 #include "../HackerDevice.h"
@@ -17,10 +18,15 @@ namespace DesktopAnalysis {
 using namespace DesktopProtocol;
 
 namespace {
-constexpr uint32_t options = 0x3f | (uint32_t)FrameAnalysisOptions::FMT_BUF_BIN
+constexpr uint32_t directory_option = 1u << 27;
+constexpr uint32_t desktop_options = directory_option | command_option | binding_option;
+constexpr uint32_t options = desktop_options | 0x3f | (uint32_t)FrameAnalysisOptions::FMT_BUF_BIN
 	| (uint32_t)FrameAnalysisOptions::FMT_BUF_TXT | (uint32_t)FrameAnalysisOptions::FMT_2D_DDS;
 
 struct Writes {
+	PassBatch passes;
+	std::unique_ptr<BindingBatch> bindings;
+	std::unique_ptr<CommandBatch> commands;
 	uint64_t bytes = 0;
 	std::vector<std::move_only_function<bool()>> files;
 	std::atomic<bool> cancel{}, done{};
@@ -97,6 +103,21 @@ FrameAnalysisContext *immediate_context(HackerDevice *device)
 }
 
 bool Recording() { return recording.load(std::memory_order_relaxed); }
+
+PassBatch *Passes()
+{
+	return Recording() ? &job.writes->passes : nullptr;
+}
+
+BindingBatch *Bindings()
+{
+	return Recording() ? job.writes->bindings.get() : nullptr;
+}
+
+CommandBatch *RecordingCommands()
+{
+	return Recording() ? job.writes->commands.get() : nullptr;
+}
 
 bool IncludesContext(const FrameAnalysisContext *context)
 {
@@ -190,6 +211,18 @@ void LogClosed(bool success)
 	auto &writes = *job.writes;
 	if (writes.submitted && !writes.done)
 		return;
+	if (!writes.submitted && job.state.draws && success && !job.cancelled)
+		writes.files.emplace_back([batch = std::move(writes.passes), path = std::wstring(G->ANALYSIS_PATH)] {
+			return batch.Write(path);
+		});
+	if (writes.bindings && success && !job.cancelled)
+		writes.files.emplace_back([batch = std::move(writes.bindings), path = std::wstring(G->ANALYSIS_PATH)] {
+			return batch->Write(path);
+		});
+	if (writes.commands && success && !job.cancelled)
+		writes.files.emplace_back([batch = std::move(writes.commands), path = std::wstring(G->ANALYSIS_PATH)] {
+			return batch->Write(path);
+		});
 	if (!writes.files.empty() && success && !job.cancelled) {
 		writes.submitted = true;
 		if (ShaderCache::submit_worker(write_files))
@@ -268,10 +301,11 @@ const char *Analysis(HackerDevice *device, const Analyse &cmd, AnalysisState &re
 		auto current = G->cur_analyse_options;
 		if (context)
 			context->CloseAnalysisLog();
-		G->def_analyse_options = FrameAnalysisOptions(cmd.options);
+		const bool configured = (cmd.options & directory_option) != 0;
+		G->def_analyse_options = FrameAnalysisOptions(cmd.options & ~desktop_options);
 		if (cmd.frames > 1)
 			G->def_analyse_options |= FrameAnalysisOptions::HOLD;
-		if (!Start(folder)) {
+		if (!Start(folder, configured)) {
 			G->def_analyse_options = defaults;
 			if (context)
 				context->Release();
@@ -280,13 +314,18 @@ const char *Analysis(HackerDevice *device, const Analyse &cmd, AnalysisState &re
 		job = {};
 		job.defaults = defaults;
 		job.writes = std::make_unique<Writes>();
+		if (cmd.options & binding_option)
+			job.writes->bindings = std::make_unique<BindingBatch>();
+		if (cmd.options & command_option)
+			job.writes->commands = std::make_unique<CommandBatch>();
 		job.current = current;
 		immediate = context;
 		job.request = cmd;
 		job.connection = connection;
 		job.deadline = GetTickCount64() + 120000;
 		job.state.requested = cmd.frames;
-		job.state.directory = DesktopUtf8(folder, wcslen(folder));
+		const wchar_t *directory = configured ? G->ANALYSIS_PATH : folder;
+		job.state.directory = DesktopUtf8(directory, wcslen(directory));
 		job.state.options = cmd.options;
 		phase(ANALYSIS_RECORDING);
 		recording = true;

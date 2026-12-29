@@ -1,5 +1,6 @@
 """Exercise hunting on real draws without sending input to the desktop."""
 import json
+import os
 import shutil
 import struct
 import subprocess
@@ -10,7 +11,7 @@ from pathlib import Path
 from check import execute
 
 harness = Path(__file__).resolve().parents[1]
-release = harness.parents[1] / "x64" / "Release"
+release = Path(os.environ.get("XXMI_HARNESS_RELEASE", harness.parents[1] / "x64" / "Release"))
 
 
 def run(root, mode, selection, marking="skip"):
@@ -21,13 +22,20 @@ def run(root, mode, selection, marking="skip"):
     for name in ("d3d11.dll", "d3dcompiler_47.dll", "dxcompiler.dll", "dxil.dll", "SPIRV-Tools-shared.dll"):
         shutil.copyfile(release / name, root / name)
     exe = root / "harness.exe"
-    shutil.copyfile(source / exe.name, exe)
+    key = "XXMI_VK_HARNESS" if vulkan else "XXMI_DX12_HARNESS"
+    shutil.copyfile(os.environ.get(key, source / exe.name), exe)
     for shader in source.glob("*.spv"):
         shutil.copyfile(shader, root / shader.name)
 
     settings = ["Loader.target=harness.exe", "Loader.require_admin=false", "System.check_foreground_window=0",
                 "Hunting.hunting=1", "Hunting.repeat_rate=1", f"Hunting.marking_mode={marking}"]
-    if selection == "capture":
+    if selection in ("log", "capture", "hold"):
+        # A startup reload re-arms the inverted capture key.
+        settings.append("System.config_initialization_delay=-1")
+    if selection == "log":
+        settings.extend(["Hunting.analyse_frame=NO_VK_F24", "Hunting.capture_shader_fingerprints=1",
+                         "Hunting.analyse_options="])
+    elif selection == "capture":
         settings.extend(["Hunting.analyse_frame=NO_VK_F24", "Hunting.capture_shader_fingerprints=1",
                          "Hunting.analyse_options=dump_rt dump_tex dump_cb dump_vb dump_ib buf txt dds"])
     elif selection == "hold":
@@ -44,7 +52,7 @@ def run(root, mode, selection, marking="skip"):
             ["warmup=2", "frames=12", "meshes=8", "passes=1", "dump=image.bmp"])
     if selection == "hold":
         execute(exe, ["warmup=2", "frames=6", "meshes=42", "draw-from=41", "passes=1", "animated-rt"], root)
-        folder, = root.glob("FrameAnalysis-*")
+        folder, = root.glob("FrameAnalysis/FrameAnalysis-*")
         red = [path.read_bytes()[148] for path in sorted(folder.glob("*.000001-ps-t0*.dds"))]
         if len(red) < 3 or set(red) != {0, 255} or any(a == b for a, b in zip(red, red[1:])):
             raise AssertionError(f"hold did not preserve alternating texture colors: {red}")
@@ -52,22 +60,23 @@ def run(root, mode, selection, marking="skip"):
     if mode == "dxil":
         args.append("dxil")
     output = execute(exe, args, root)
-    if selection == "capture":
-        check_capture(root, vulkan)
+    if selection in ("capture", "log"):
+        check_capture(root, vulkan, selection == "log")
     if marking == "pink" and not any(path.read_bytes().startswith(b"\xff\xd8") for path in root.rglob("*-ib.jpg")):
         raise AssertionError(f"{mode}: marking the highlighted mesh did not save a JPEG")
     return next(line.split()[-1] for line in output.splitlines() if line.startswith(b"picture checksum"))
 
 
-def check_capture(root, vulkan):
-    captures = list(root.glob("FrameAnalysis-*"))
+def check_capture(root, vulkan, log_only):
+    captures = list(root.glob("FrameAnalysis/FrameAnalysis-*"))
     if len(captures) != 1:
         raise AssertionError(f"expected one frame analysis, got {len(captures)}")
     folder, = captures
+    first = "000002" if vulkan else "000001"
     if vulkan:
         log = (folder / "log.txt").read_text()
         assert "Dispatch(ThreadGroupCountX:1, ThreadGroupCountY:1, ThreadGroupCountZ:1)" in log
-    first = "000002" if vulkan else "000001"
+        assert f"{first} DrawIndexedInstanced(" in log, "capture lost the draw following Dispatch"
     draws = [row.split("\t") for row in (folder / "shader-draws.tsv").read_text().splitlines()]
     stages = {}
     for _, _, draw, stage, record_id in draws:
@@ -80,6 +89,9 @@ def check_capture(root, vulkan):
             assert {"sv_position", "psize", "sv_clipdistance", "sv_culldistance"} <= semantics, semantics
         stages[stage] = record["hash"]
     assert {"vs", "ps"} <= stages.keys(), stages
+    if log_only:
+        assert not list(folder.glob("*.buf")) and not list(folder.glob("*.dds"))
+        return
     original, = folder.glob(f"{first}-ib=*-vs=*.buf")
     for stage, shader_hash in stages.items():
         assert f"-{stage}={shader_hash:016x}" in original.name, (stage, original.name)
@@ -118,6 +130,7 @@ def check_capture(root, vulkan):
 for mode in sys.argv[1:] or ("native", "d3d12", "dxbc", "dxil"):
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp)
+        run(base / "log", mode, "log")
         if mode == "dxbc":
             run(base / "hold", mode, "hold")
         images = {}

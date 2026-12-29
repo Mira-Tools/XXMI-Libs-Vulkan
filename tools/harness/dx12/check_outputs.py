@@ -1,5 +1,6 @@
 """Check rejected draws, depth-sorted capture and subsequent game rendering."""
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -10,8 +11,8 @@ here = Path(__file__).resolve().parent
 run = Path(sys.argv[1]).resolve()
 
 
-def render(root, *args, meshes=4):
-    subprocess.run([root / "harness.exe", "frames=8", f"meshes={meshes}", "passes=1", "gpu-debug",
+def render(root, *args, meshes=4, passes=1):
+    subprocess.run([root / "harness.exe", "frames=8", f"meshes={meshes}", f"passes={passes}", "gpu-debug",
                     "dump=result.bmp", *args], cwd=root, check=True, timeout=60)
     data = (root / "result.bmp").read_bytes()
     pixels = data[struct.unpack_from("<I", data, 10)[0]:]
@@ -86,6 +87,130 @@ draw = 3, 0
     assert render(root, "layers", "rootconst", meshes=1) != skipped, "custom PS did not draw"
     assert render(root, "layers", "full-root", meshes=1) == skipped, "game PS wrote to the custom target"
     print("rejected target extension: OK")
+    # The game compares the high bits of 0x42 with 0x50 and replaces only the low nibble.
+    # The indexed writer is closer than the reader, so it must leave depth intact.
+    indexed = """mask = 0
+drawindexed = 6, 12, 0"""
+    nested = f"""stencil_ref = 70
+stencil_write_mask = 0x1f
+run = CustomShaderQuad
+
+[CustomShaderQuad]
+depth_stencil_state_merge = 1
+{indexed}"""
+    independent = """vs = game-targets.hlsl
+ps = target.hlsl
+cull = none
+topology = triangle_list
+mask = 0
+run = BuiltInCommandListUnbindAllRenderTargets
+o0 = set_viewport ResourceTarget
+oD = ref ResourceDepth
+draw = 3, 0"""
+    for writer, expected, width in ((indexed, 0x52, 320), (nested, 0x46, 320), (independent, 0x52, 640)):
+        target.write_text(skip + f"""ResourceTarget = ref o0
+ResourceDepth = ref oD
+run = CustomShaderWrite
+run = CustomShaderRead
+
+[ResourceTarget]
+[ResourceDepth]
+
+[CustomShaderWrite]
+depth_stencil_state_merge = 1
+depth_enable = true
+depth_func = greater_equal
+depth_write_mask = zero
+{writer}
+
+[CustomShaderRead]
+depth_stencil_state_merge = 1
+stencil_enable = true
+stencil_read_mask = 0xff
+stencil_ref = {expected}
+stencil_front = equal keep keep keep
+stencil_back = equal keep keep keep
+drawindexed = 6, 6, 0
+""")
+        for args in ((), ("stream",)):
+            pixels = render(root, "layers-stencil", *args, meshes=1)
+            row = b"\x00\x00\x40\xff" * width + skipped[:4] * (640 - width)
+            assert pixels == row * 360, (args, expected, width, "stencil write or test")
+            print("depth/stencil merge", *args, hex(expected), width, "OK")
+    target.write_text(skip + """run = CustomShaderOffscreen
+drawindexed = 6, 6, 0
+
+[ResourceDepth]
+type = Texture2D
+format = D32_FLOAT
+bind_flags = depth_stencil
+width = 64
+height = 64
+mips = 1
+msaa = 1
+array = 1
+
+[CustomShaderOffscreen]
+vs = game-targets.hlsl
+ps = target.hlsl
+depth_stencil_state_merge = 1
+depth_enable = true
+topology = triangle_list
+run = BuiltInCommandListUnbindAllRenderTargets
+oD = set_viewport ResourceDepth
+draw = 3, 0
+""")
+    pixels = render(root, "layers-pass", meshes=1)
+    assert pixels == b"\x00\x00\x40\xff" * 640 * 360, "rejected offscreen draw suppressed the next draw in a render pass"
+    subprocess.run([sys.executable, here.parent / "common" / "make_ini.py", root / "d3dx.ini",
+                    "System.check_foreground_window=0", "Logging.spike_log_threshold=0.001"], check=True)
+    writer = "drawindexed = 6, 12, 0"
+    for setup, operation, expect_reuse in (
+        ("", writer, False),
+        (writer, "run = CustomShaderReadOnly", True),
+        (writer, "clear = ResourceDepth depth 1.0", False),
+    ):
+        target.write_text(skip + f"""{setup}
+ResourceDepth = copy oD
+{operation}
+ResourceDepth = copy oD
+ResourceTarget = ref o0
+ps-t0 = ResourceDepth
+run = CustomShaderShowDepth
+ps-t0 = null
+
+[ResourceDepth]
+bind_flags = depth_stencil shader_resource
+[ResourceTarget]
+
+[CustomShaderReadOnly]
+depth_stencil_state_merge = 1
+depth_enable = true
+depth_write_mask = zero
+drawindexed = 6, 0, 0
+
+[CustomShaderShowDepth]
+vs = game-targets.hlsl
+ps = game-targets.hlsl
+depth_enable = false
+cull = none
+topology = triangle_list
+run = BuiltInCommandListUnbindAllRenderTargets
+o0 = set_viewport ResourceTarget
+draw = 3, 0
+""")
+        pixels = render(root, "layers", meshes=1)
+        red = pixels[2::4]
+        for y in range(360):
+            row = red[y*640:(y+1)*640]
+            assert set(row[:320]) <= {127, 128} and not any(row[320:]), (operation, y, "stale depth")
+        log = (root / "d3d11_spike_log.txt").read_text(encoding="utf-8-sig")
+        reused = re.findall(r"D3D12 depth copies reused (\d+)", log)
+        # Eight presents give seven measured intervals. Zero counters are omitted.
+        expected = ["1"] * 7 if expect_reuse else []
+        assert reused == expected, (operation, "depth copies reused", reused)
+        print("depth copy after", operation, "OK")
+    shutil.copyfile(run / "d3dx.ini", root / "d3dx.ini")
     target.unlink()
     for name in ("layers.ini", "layer-mask.hlsl", "layer-composite.hlsl"):
         shutil.copyfile(here / "case" / name, mods / name)
@@ -100,3 +225,14 @@ draw = 3, 0
             for actual in colors:
                 assert all(abs(a-b) <= 1 for a, b in zip(actual, rgb)), (args, left, tuple(actual), rgb)
         print(*args, "OK")
+        if args == ("layers",):
+            reference = pixels
+    for passes, args in ((1, ()), (2, ("dxil",)), (2, ("dxil", "stream", "side", "warmup=2"))):
+        pixels = render(root, "layers-delay", *args, meshes=2 // passes, passes=passes)
+        assert pixels == reference, (args, passes, "delayed composite or following game draw changed")
+        print("delayed layers", *args, passes, "lists OK")
+    pixels = render(root, "layers-late-wait", "dxil", "stream", "side", "warmup=2", meshes=1, passes=2)
+    for x, rgb in ((160, (127, 0, 255)), (440, (25, 25, 38)), (600, (255, 0, 0))):
+        offset = (640 * 180 + x) * 4
+        assert all(abs(a-b) <= 1 for a, b in zip(pixels[offset:offset+3][::-1], rgb)), (x, "unproven wait")
+    print("delayed layers without a wait at record time OK")

@@ -55,7 +55,7 @@ CLASSES = {
         'SetEventOnMultipleFenceCompletion',
     ]),
     'Dx12CommandQueue': ('ID3D12CommandQueue', [
-        'GetDevice', 'ExecuteCommandLists', 'Signal', 'Wait',
+        'GetDevice', 'ExecuteCommandLists', 'Signal', 'Wait', 'UpdateTileMappings', 'CopyTileMappings',
     ]),
     'Dx12GraphicsCommandList': ('ID3D12GraphicsCommandList10', [
         'GetDevice', 'Close', 'Reset', 'ClearState',
@@ -76,7 +76,9 @@ CLASSES = {
         'OMSetBlendFactor', 'OMSetStencilRef', 'OMSetFrontAndBackStencilRef',
         'ResourceBarrier', 'Barrier',
         'ClearRenderTargetView', 'ClearUnorderedAccessViewUint', 'ClearUnorderedAccessViewFloat', 'DiscardResource',
-        'CopyTextureRegion', 'CopyResource', 'CopyBufferRegion',
+        'CopyTextureRegion', 'CopyResource', 'CopyBufferRegion', 'CopyTiles',
+        'ClearDepthStencilView', 'ResolveSubresource', 'ResolveSubresourceRegion',
+        'InitializeMetaCommand', 'ExecuteMetaCommand', 'DispatchGraph',
     ]),
     'Dx12DescriptorHeap': ('ID3D12DescriptorHeap', [
         'GetDevice', 'GetCPUDescriptorHandleForHeapStart', 'GetDesc',

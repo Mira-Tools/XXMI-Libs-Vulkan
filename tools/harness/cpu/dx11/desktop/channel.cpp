@@ -27,6 +27,11 @@
 
 #include <windows.h>
 #include <d3d11.h>
+#include <d3d11_1.h>
+#include <fstream>
+#include <map>
+#include "../../../../../ThirdPartyLibs/nlohmann/json.hpp"
+#include "../../../../../ShaderFingerprint/Fnv.h"
 #include <d3dcompiler.h>
 #include <math.h>
 #include <stdio.h>
@@ -288,6 +293,8 @@ static void check_analysis(HANDLE h)
 		return send(h, MessageType::Analyse, 133, cmd) && receive_as(h, MessageType::AnalysisState, 133, &result);
 	};
 	expect("the immediate context can record frame analysis", capture(ANALYSIS_QUERY) && result.ready);
+	constexpr uint32_t configured_directory = 1u << 27;
+	expect("analysis advertises the configured directory", result.options & configured_directory);
 	cmd.id = 321;
 	cmd.action = ANALYSIS_BEGIN;
 	cmd.max_resources = 10;
@@ -306,12 +313,83 @@ static void check_analysis(HANDLE h)
 	InterlockedExchange(&analysis_scene, TWO_SWAP_CHAINS);
 	expect("the secondary swap chain is presenting", wait_count(&analysis_frames, 0));
 	cmd.id++;
-	expect("only the driving swap chain advances the capture", capture(ANALYSIS_BEGIN) && capture(ANALYSIS_QUERY)
+	auto await_save = [&] {
+		for (int i = 0; i < 200; ++i) {
+			if (!capture(ANALYSIS_QUERY))
+				return false;
+			if (result.phase != ANALYSIS_SAVING)
+				return true;
+		}
+		return false;
+	};
+	expect("only the driving swap chain advances the capture", capture(ANALYSIS_BEGIN) && await_save()
 		&& result.phase == ANALYSIS_COMPLETE && result.draws == 1);
+	cmd.id++;
+	std::ifstream passes(run_folder + "\\" + result.directory + "\\passes.jsonl");
+	unsigned color = 0, ini = 0, input = 0;
+	bool linked = false;
+	for (std::string text; std::getline(passes, text);) {
+		auto row = nlohmann::json::parse(text);
+		if (row.value("path", "") == "Mods\\channel\\mod.ini")
+			ini = row.at("id");
+		if (row.value("slot", "") == "o0" && row.at("width") == 320 && row.at("height") == 180)
+			color = row.at("id");
+		if (row.value("slot", "") == "vs-t1" && row.at("offset") == 32 && row.at("bytes") == 64)
+			input = row.at("id");
+		if (row.value("draw", 0) == 1 && ini && color && input) {
+			auto &views = row.at("views");
+			linked = std::find(views.begin(), views.end(), color) != views.end()
+				&& std::find(views.begin(), views.end(), input) != views.end() && row.at("inis").at(0) == ini;
+		}
+	}
+	expect("log-only capture links the output, VS buffer range and matching INI without readback", linked && !result.resources && !result.reserved_bytes);
+	cmd.options = configured_directory | (1u << 26) | (1u << 25) | 0x208;
+	cmd.max_resources = 1;
+	bool saved = capture(ANALYSIS_BEGIN) && await_save();
+	expect("metadata does not count against the buffer limit", saved && result.phase == ANALYSIS_COMPLETE
+		&& result.resources == 1 && result.options == cmd.options);
+	expect("configured capture uses the default parent", result.directory.starts_with(run_folder + "\\FrameAnalysis\\FrameAnalysis-"));
+	std::ifstream bindings(result.directory + "\\bindings.jsonl");
+	std::string line;
+	bool window = false;
+	while (std::getline(bindings, line)) {
+		auto row = nlohmann::json::parse(line);
+		if (row.value("slot", "") == "vs-cb0")
+			window = row["draw"] == 1 && row["dump_offset"] == 256 && row["bytes"] == 256;
+	}
+	expect("the CBV preserves the visible DX11.1 range", window);
+	std::ifstream commands(result.directory + "\\commands.jsonl");
+	bool branch = false, assignment = false, second = false, outcome = false;
+	std::map<int, std::string> definitions;
+	unsigned slots = 0;
+	int condition = 0, seq = 0;
+	while (std::getline(commands, line)) {
+		auto row = nlohmann::json::parse(line);
+		if (row.contains("id"))
+			definitions.emplace(row["id"].get<int>(), row["text"].get<std::string>());
+		outcome |= row.value("outcome", "") == "issued" && row.value("draw", 0) == 1;
+		if (!row.contains("definition"))
+			continue;
+		++seq;
+		auto &text = definitions.at(row["definition"].get<int>());
+		branch |= text.ends_with("if $trace >= 0") && row.value("result", "") == "true";
+		assignment |= text.ends_with("$trace = 7") && row.value("value", "") == "7" && row.value("parent", 0) > 0;
+		second |= text.ends_with("$trace_second = 13") && row.value("value", "") == "13";
+		if (text.ends_with("if $trace == 7") && row.value("result", "") == "true")
+			condition = seq;
+		for (int i = 0; i < 4; ++i)
+			if (row.value("slot", "") == "ps-t" + std::to_string(i) &&
+					(i != 1 || (condition && row.value("parent", 0) == condition)))
+				slots |= 1u << i;
+	}
+	expect("the command trace records the evaluated branch and assignment on the submitted draw",
+		branch && assignment && second && outcome);
+	expect("batched and ranged bindings retain their slots and condition", slots == 15);
+	cmd.max_resources = 10;
 	InterlockedExchange(&analysis_scene, VOLUME_TEXTURE);
 	cmd.id++;
 	cmd.options = 0x104; // DUMP_SRV | FMT_2D_DDS
-	expect("an unsupported volume texture makes the capture partial", capture(ANALYSIS_BEGIN) && capture(ANALYSIS_QUERY)
+	expect("an unsupported volume texture makes the capture partial", capture(ANALYSIS_BEGIN) && await_save()
 		&& result.phase == ANALYSIS_PARTIAL && result.missing == 1 && !result.detail.empty());
 	InterlockedExchange(&analysis_scene, NO_SCENE);
 	expect("ending the hunt restores previous settings", hunt(HUNT_END, state)
@@ -320,6 +398,60 @@ static void check_analysis(HANDLE h)
 
 static void check_trials(HANDLE h)
 {
+	TriggerBindingsReply keys;
+	bool listed = send(h, MessageType::GetTriggerBindings, 130, GetKeyBindings{})
+		&& receive_as(h, MessageType::TriggerBindingsReply, 130, &keys);
+	uint64_t cycle = 0, hold = 0, fade = 0;
+	for (const auto &key : keys.bindings) {
+		if (key.section.ends_with("LogicalCycle"))
+			cycle = key.id;
+		if (key.section.ends_with("Fade"))
+			fade = key.id;
+		if (key.kind == KEY_HOLD)
+			hold = key.id;
+	}
+	expect("logical binding IDs", listed && cycle && hold && cycle != hold);
+	BindingTriggered result;
+	auto trigger = [&](TriggerBinding request, const char *error = nullptr) {
+		return send(h, MessageType::TriggerBinding, 131, request) &&
+			(error ? error_reply(h, 131, error) : receive_as(h, MessageType::BindingTriggered, 131, &result));
+	};
+	expect("IniParams transition blocks a second press", fade && trigger({ fade, 21, BINDING_PRESS, 0, -1 })
+		&& result.transitioning && trigger({ fade, 22, BINDING_PRESS, 0, 0 }, "TRANSITION_PENDING"));
+	SweepBindingsReply sweep;
+	bool conditional = false, sparse = false, pending = false, complete = false;
+	listed = send(h, MessageType::GetSweepBindings, 132, GetKeyBindings{})
+		&& receive_as(h, MessageType::SweepBindingsReply, 132, &sweep);
+	for (const auto &key : sweep.bindings) {
+		if (key.id == fade)
+			pending = key.transitioning;
+		if (key.id == cycle)
+			complete = !key.conditional && key.vars.size() == 1 && key.vars[0].cycle_values.size() == 2;
+		if (key.section.ends_with("Sparse")) {
+			conditional = key.conditional;
+			for (const auto &var : key.vars)
+				if (var.name.ends_with("preview"))
+					sparse = var.cycle_values.empty();
+		}
+	}
+	expect("sweep metadata identifies conditional and partial cycles", listed && complete && conditional && sparse);
+	expect("IniParams transition is visible in binding queries", pending);
+	TriggerBinding next{ cycle, 1, BINDING_NEXT, 0, -1 };
+	expect("logical cycle and retry", trigger(next) && result.before == -1 && result.after == 0
+		&& trigger(next, "DUPLICATE_OPERATION"));
+	expect("check a lost reply without repeating the step", trigger({ cycle, 1, BINDING_CHECK, 0, -2 })
+		&& result.before == -1 && result.after == 0
+		&& trigger({ hold, 1, BINDING_CHECK, 0, -2 }, "UNKNOWN_OPERATION")
+		&& trigger({ cycle, 2, BINDING_CHECK, 0, -2 }, "UNKNOWN_OPERATION"));
+	expect("stale index cannot advance a cycle", trigger({ cycle, 2, BINDING_NEXT, 0, -1 }, "BINDING_CHANGED"));
+	expect("cycle boundaries and back", trigger({ cycle, 3, BINDING_PREVIOUS, 0, 0 }, "CONDITION_OR_BOUNDARY")
+		&& trigger({ cycle, 4, BINDING_NEXT, 0, 0 }) && trigger({ cycle, 5, BINDING_PREVIOUS, 0, 1 })
+		&& result.after == 0);
+	expect("hold starts", trigger({ hold, 6, BINDING_HOLD, 80, -1 }) && result.after == 0);
+	Sleep(350);
+	expect("hold expires and can be released early", trigger({ hold, 7, BINDING_HOLD, 3000, -1 })
+		&& trigger({ hold, 8, BINDING_RELEASE, 0, 0 }) && result.after == -1);
+	Sleep(250);
 	BeginTrial begin;
 	begin.id = 41;
 	begin.duration_ms = 10000;
@@ -345,6 +477,7 @@ static void check_trials(HANDLE h)
 		&& error_reply(h, 110, "INVALID_VARIABLE") && read_values(3, 1));
 	begin.vars.resize(1);
 	expect("a preview is visible", start() && read_values(7, 1));
+	expect("no trigger during preview", trigger({ cycle, 9, BINDING_NEXT, 0, 0 }, "BUSY"));
 	expect("a second preview cannot replace the first", send(h, MessageType::BeginTrial, 114, begin)
 		&& error_reply(h, 114, "BUSY"));
 	expect("a different owner cannot restore a preview", send(h, MessageType::EndTrial, 115, EndTrial{ 42 })
@@ -354,17 +487,39 @@ static void check_trials(HANDLE h)
 	VarsApplied applied;
 	SetVars set;
 	set.vars = { { OTHER_VARIABLE, 6 } };
-	ReloadQueued queued;
-	bool ok = start() && send(h, MessageType::SetVars, 116, set) && receive_as(h, MessageType::VarsApplied, 116, &applied)
-		&& send(h, MessageType::ReloadConfig, 117, ReloadConfig{}) && receive_as(h, MessageType::ReloadQueued, 117, &queued);
-	Received r;
-	Event event;
-	while (ok && (ok = receive(h, &r))) {
-		if (r.header.type == (uint16_t)MessageType::Event && DecodePayload(r.payload.data(), r.payload.size(), &event)
-				&& event.kind == EVENT_RELOADED)
-			break;
-	}
+	auto reload = [&]() {
+		ReloadQueued queued;
+		if (!send(h, MessageType::ReloadConfig, 117, ReloadConfig{}) || !receive_as(h, MessageType::ReloadQueued, 117, &queued))
+			return false;
+		Received r;
+		Event event;
+		while (receive(h, &r)) {
+			if (r.header.type == (uint16_t)MessageType::Event && DecodePayload(r.payload.data(), r.payload.size(), &event)
+					&& event.kind == EVENT_RELOADED)
+				return true;
+		}
+		return false;
+	};
+	bool ok = start() && send(h, MessageType::SetVars, 116, set) && receive_as(h, MessageType::VarsApplied, 116, &applied) && reload();
 	expect("reload saves unrelated persistent edits without the preview", ok && stop(TRIAL_RELOADED) && read_values(3, 6));
+	expect("reload invalidates binding IDs", trigger({ cycle, 10, BINDING_NEXT, 0, -2 }, "STALE_BINDING"));
+	listed = send(h, MessageType::GetTriggerBindings, 130, GetKeyBindings{})
+		&& receive_as(h, MessageType::TriggerBindingsReply, 130, &keys);
+	for (const auto &key : keys.bindings)
+		if (key.kind == KEY_HOLD)
+			hold = key.id;
+	auto overlay = [&](float other, float preview) {
+		set.vars = { { OTHER_VARIABLE, other } };
+		if (!send(h, MessageType::SetVars, 116, set) || !receive_as(h, MessageType::VarsApplied, 116, &applied))
+			return false;
+		for (int i = 0; i < 10; ++i)
+			if (read_values(preview, other))
+				return true;
+		return false;
+	};
+	expect("releasing an overlapping preset restores the active hold", listed
+		&& trigger({ hold, 11, BINDING_HOLD, 5000, -1 }) && read_values(7, 6) && overlay(9, 9) && overlay(6, 7));
+	expect("reload during hold does not persist the temporary value", reload() && read_values(3, 6));
 	begin.id++;
 	begin.duration_ms = 150;
 	expect("a bounded preview starts", start());
@@ -1291,7 +1446,7 @@ static DWORD WINAPI client(LPVOID)
 	HelloReply info;
 	bool ok = send(h, MessageType::Hello, 1, hello) && receive_as(h, MessageType::HelloReply, 1, &info);
 	expect("HelloReply", ok);
-	const uint64_t required = CAPABILITY_VARS | CAPABILITY_OVERLAY | CAPABILITY_TOGGLE_LOCK;
+	const uint64_t required = CAPABILITY_VARS | CAPABILITY_OVERLAY | CAPABILITY_TOGGLE_LOCK | CAPABILITY_TRIGGER_BINDING;
 	expect("HelloReply: version 1, this process, D3D11, VARS, OVERLAY and TOGGLE_LOCK", info.version == 1
 		&& info.pid == GetCurrentProcessId() && info.render_api == RENDER_D3D11
 		&& (info.capabilities & required) == required);
@@ -1365,6 +1520,14 @@ static HWND create_secondary(IDXGISwapChain *swap, CreateFn create, IDXGISwapCha
 	return other;
 }
 
+static ID3DBlob *analysis_vertex_shader()
+{
+	const char source[] = "Texture3D<float4> t; float4 main(uint i:SV_VertexID):SV_Position { return t.Load(int4(i,0,0,0)); }";
+	ID3DBlob *blob;
+	CHECK(D3DCompile(source, sizeof(source) - 1, NULL, NULL, NULL, "main", "vs_5_0", 0, 0, &blob, NULL));
+	return blob;
+}
+
 static void present_analysis_scene(IDXGISwapChain *swap, CreateFn create, ID3D11Device *dev, ID3D11DeviceContext *ctx)
 {
 	IDXGISwapChain *secondary;
@@ -1376,10 +1539,17 @@ static void present_analysis_scene(IDXGISwapChain *swap, CreateFn create, ID3D11
 	CHECK(dev->CreateTexture3D(&desc, NULL, &volume));
 	CHECK(dev->CreateShaderResourceView(volume, NULL, &view));
 	volume->Release();
-	const char source[] = "Texture3D<float4> t; float4 main(uint i:SV_VertexID):SV_Position { return t.Load(int4(i,0,0,0)); }";
-	ID3DBlob *blob;
+	D3D11_BUFFER_DESC buffer_desc{128, D3D11_USAGE_DEFAULT, D3D11_BIND_SHADER_RESOURCE};
+	ID3D11Buffer *buffer;
+	CHECK(dev->CreateBuffer(&buffer_desc, nullptr, &buffer));
+	D3D11_SHADER_RESOURCE_VIEW_DESC srv{DXGI_FORMAT_R32_UINT, D3D11_SRV_DIMENSION_BUFFER};
+	srv.Buffer.FirstElement = 8;
+	srv.Buffer.NumElements = 16;
+	ID3D11ShaderResourceView *input;
+	CHECK(dev->CreateShaderResourceView(buffer, &srv, &input));
+	buffer->Release();
+	ID3DBlob *blob = analysis_vertex_shader();
 	ID3D11VertexShader *vs, *other_vs;
-	CHECK(D3DCompile(source, sizeof(source) - 1, NULL, NULL, NULL, "main", "vs_5_0", 0, 0, &blob, NULL));
 	CHECK(dev->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), NULL, &vs));
 	CHECK(device->CreateVertexShader(blob->GetBufferPointer(), blob->GetBufferSize(), NULL, &other_vs));
 	blob->Release();
@@ -1387,6 +1557,13 @@ static void present_analysis_scene(IDXGISwapChain *swap, CreateFn create, ID3D11
 	device->GetImmediateContext(&other_context);
 	other_context->VSSetShader(other_vs, NULL, 0);
 	other_context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+	ID3D11DeviceContext1 *extended;
+	CHECK(ctx->QueryInterface(IID_PPV_ARGS(&extended)));
+	ID3D11Buffer *constants;
+	D3D11_BUFFER_DESC cb = {768, D3D11_USAGE_DEFAULT, D3D11_BIND_CONSTANT_BUFFER};
+	CHECK(dev->CreateBuffer(&cb, nullptr, &constants));
+	UINT first = 16, length = 16;
+	extended->VSSetConstantBuffers1(0, 1, &constants, &first, &length);
 	while (analysis_scene && !client_done && GetTickCount() - launch_tick < 120000) {
 		if (analysis_scene == TWO_SWAP_CHAINS) {
 			CHECK(secondary->Present(0, 0));
@@ -1394,16 +1571,21 @@ static void present_analysis_scene(IDXGISwapChain *swap, CreateFn create, ID3D11
 		}
 		ctx->VSSetShader(vs, NULL, 0);
 		ctx->VSSetShaderResources(0, 1, &view);
+		ID3D11ShaderResourceView *range = analysis_scene == TWO_SWAP_CHAINS ? input : nullptr;
+		ctx->VSSetShaderResources(1, 1, &range);
 		ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 		ctx->Draw(3, 0);
 		CHECK(swap->Present(0, 0));
 		InterlockedIncrement(&analysis_frames);
 	}
+	constants->Release();
+	extended->Release();
 	ctx->ClearState();
 	other_context->ClearState();
 	other_context->Release();
 	other_vs->Release();
 	vs->Release();
+	input->Release();
 	view->Release();
 	secondary->Release();
 	device->Release();
@@ -1457,6 +1639,24 @@ static void check_raw_mouse()
 	expect("a separate MOVE region preserves a raw click with motion", capture.raw(mouse, inside, client, true));
 	mouse.usButtonFlags = RI_MOUSE_LEFT_BUTTON_UP;
 	expect("the raw release with motion stays captured", capture.raw(mouse, inside, client, true));
+	capture.clear();
+	mouse = {};
+	mouse.usButtonFlags = RI_MOUSE_LEFT_BUTTON_DOWN;
+	expect("a web click filters its raw duplicate", capture.raw(mouse, inside, client, false, true));
+	mouse.usButtonFlags = 0;
+	mouse.lLastX = 1;
+	expect("a web drag keeps raw motion outside the panel", capture.raw(mouse, outside, client, false));
+	mouse.usButtonFlags = RI_MOUSE_LEFT_BUTTON_UP;
+	expect("a closed web panel still owns the raw release", capture.raw(mouse, outside, client, false));
+	mouse.usButtonFlags = RI_MOUSE_RIGHT_BUTTON_DOWN;
+	expect("a web panel preserves the game's right button", !capture.raw(mouse, inside, client, false, true));
+	mouse.usButtonFlags = 0;
+	expect("the game keeps raw right-drag motion across the web panel",
+		!capture.raw(mouse, inside, client, false, true) && !capture.raw(mouse, outside, client, false));
+	mouse.usButtonFlags = RI_MOUSE_RIGHT_BUTTON_UP;
+	expect("a web panel preserves the game's right release", !capture.raw(mouse, inside, client, false, true));
+	mouse.usButtonFlags = 0;
+	expect("the web panel captures raw hover after release", capture.raw(mouse, inside, client, false, true));
 }
 
 static void check_mouse_regions(HWND window, IDXGISwapChain *swap, CreateFn create)
@@ -1603,6 +1803,17 @@ static void write_mod_ini(const std::string &folder)
 	fprintf(f, "[Constants]\nglobal $test = 2\nglobal persist $preview = 3\nglobal persist $other = 1\n");
 	for (unsigned i = 0; i < 256; i++)
 		fprintf(f, "global $pressure%u = 0\n", i);
+	ID3DBlob *blob = analysis_vertex_shader();
+	fprintf(f, "global $trace = 0\nglobal $trace_second = 0\n[ShaderOverrideAnalysis]\nhash = %016llx\n"
+		"if $trace >= 0\nrun = CommandListObserved\nendif\n[CommandListObserved]\n"
+		"$trace = 7\n$trace_second = 13\nps-t0 = null\nif $trace == 7\nps-t1 = null\nendif\nps-t[2:3] = null\n",
+		fnv_64_buf(blob->GetBufferPointer(), blob->GetBufferSize()));
+	fprintf(f, "[KeyLogicalCycle]\nkey = F3\ntype = cycle\nsmart = false\nwrap = false\n$test = 5, 6\n"
+		"[Present]\nif $other == 9\npreset = PresetOverlap\nendif\n[PresetOverlap]\n$preview = 9\n"
+		"[KeyLogicalHold]\nkey = F4\ntype = hold\nrelease_transition = 200\n$preview = 7\n"
+		"[KeySparse]\nkey = F6\ntype = cycle\ncondition = 1, 0, 1\n$test = 0, 1, 2\n$preview = 0,,2\n"
+		"[KeyFade]\nkey = F5\ntype = toggle\nx100 = 1\ntransition = 1500\n");
+	blob->Release();
 	fclose(f);
 }
 

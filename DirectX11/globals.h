@@ -327,6 +327,12 @@ struct Dx12SkinCandidateGroupRef {
 	uint32_t capacity_bytes;
 };
 
+struct SkinBlendOverride {
+	uint32_t output, blend;
+	bool palette_only;
+	bool operator==(const SkinBlendOverride &) const = default;
+};
+
 struct Dx12InferredSkinCandidates {
 	std::vector<std::vector<Dx12SkinCandidate>> groups;
 	std::unordered_map<uint32_t, std::vector<Dx12SkinCandidateGroupRef>> outputs;
@@ -557,7 +563,7 @@ struct Globals
 	bool deferred_contexts_enabled;
 
 	bool frame_analysis_registered;
-	bool analyse_frame;
+	std::atomic<bool> analyse_frame;
 	unsigned analyse_frame_no;
 	wchar_t ANALYSIS_PATH[MAX_PATH];
 	FrameAnalysisOptions def_analyse_options, cur_analyse_options;
@@ -749,6 +755,7 @@ struct Globals
 	std::shared_ptr<struct PaletteMeshCache> dx12_palette_meshes;
 	std::unordered_map<UINT, PaletteDeclaration::Registration> dx12_skin_registrations;
 	Dx12InferredSkinCandidates dx12_inferred_skin_candidates;
+	std::unordered_map<uint32_t, SkinBlendOverride> skin_blend_by_texcoord;
 	FuzzyTextureOverrides mFuzzyTextureOverrides;
 	std::array<std::vector<const FuzzyMatchResourceDesc *>, D3D11_RESOURCE_DIMENSION_TEXTURE3D + 1> fuzzy_texture_overrides_by_dimension;
 	CRITICAL_SECTION resource_creation_overrides_lock;

@@ -66,7 +66,11 @@
     <ClCompile Include="WaitTiming.cpp" />
     <ClCompile Include="D3D11GpuTiming.cpp" />
     <ClCompile Include="desktop\Channel.cpp" />
+    <ClCompile Include="desktop\GpuFault.cpp" />
     <ClCompile Include="desktop\Analysis.cpp" />
+    <ClCompile Include="desktop\Bindings.cpp" />
+    <ClCompile Include="desktop\Passes.cpp" />
+    <ClCompile Include="desktop\Commands.cpp" />
     <ClCompile Include="desktop\DesktopOverlay.cpp" />
     <ClCompile Include="desktop\Protocol.cpp" />
     <ClCompile Include="dx12\Dx12Hooks.cpp" />
@@ -199,6 +203,16 @@
     <ClCompile Include="HookedDXGI.cpp" />
     <ClCompile Include="Hunting.cpp" />
     <ClCompile Include="IniHandler.cpp" />
+    <ClCompile Include="webui\Config.cpp" />
+    <ClCompile Include="webui\Runtime.cpp" />
+    <ClCompile Include="webui\Host.cpp">
+      <AdditionalIncludeDirectories>$(SolutionDir)build\WebView2\build\native\include;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
+    <ClCompile Include="webui\Bridge.cpp">
+      <ObjectFileName>$(IntDir)WebUIBridge.obj</ObjectFileName>
+    </ClCompile>
+    <ClCompile Include="webui\Content.cpp" />
+    <None Include="webui\bridge.js" />
     <ClCompile Include="Input.cpp" />
     <ClCompile Include="lock.cpp" />
     <ClCompile Include="Overlay.cpp" />
@@ -255,7 +269,11 @@
     <ClInclude Include="dx12\UploadHashReadback.h" />
     <ClInclude Include="dx12\ReadbackRing.h" />
     <ClInclude Include="desktop\Channel.h" />
+    <ClInclude Include="desktop\GpuFault.h" />
     <ClInclude Include="desktop\Analysis.h" />
+    <ClInclude Include="desktop\Bindings.h" />
+    <ClInclude Include="desktop\Passes.h" />
+    <ClInclude Include="desktop\Commands.h" />
     <ClInclude Include="desktop\Profile.h" />
     <ClInclude Include="desktop\DesktopOverlay.h" />
     <ClInclude Include="desktop\Protocol.h" />
@@ -320,6 +338,12 @@
     <ClInclude Include="Hunting.h" />
     <ClInclude Include="IniText.h" />
     <ClInclude Include="IniHandler.h" />
+    <ClInclude Include="webui\Config.h" />
+    <ClInclude Include="webui\Runtime.h" />
+    <ClInclude Include="webui\Input.h" />
+    <ClInclude Include="webui\Host.h" />
+    <ClInclude Include="webui\Bridge.h" />
+    <ClInclude Include="webui\Content.h" />
     <ClInclude Include="IniSections.h" />
     <ClInclude Include="Input.h" />
     <ClInclude Include="lock.h" />
@@ -345,7 +369,9 @@
     <ClInclude Include="..\vkeys.h" />
   </ItemGroup>
   <ItemGroup>
-    <ResourceCompile Include="DirectX11.rc" />
+    <ResourceCompile Include="DirectX11.rc">
+      <AdditionalInputs>webui\bridge.js;%(AdditionalInputs)</AdditionalInputs>
+    </ResourceCompile>
   </ItemGroup>
   <PropertyGroup Label="Globals">
     <ProjectGuid>{92A679C7-A67F-4B16-B055-7A2F4C23DD80}</ProjectGuid>
@@ -423,6 +449,7 @@
       <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
       <ExceptionHandling>Async</ExceptionHandling>
       <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
+      <AdditionalOptions Condition="'$(PlatformToolset)'!='ClangCL'">/bigobj %(AdditionalOptions)</AdditionalOptions>
       <AdditionalIncludeDirectories>
         $(SolutionDir);
         $(SolutionDir)HLSLDecompiler;
@@ -577,6 +604,7 @@
     <Exec Command="&quot;$(WindowsSdkDir)bin\$(WindowsTargetPlatformVersion)\x64\dxc.exe&quot; -T cs_6_5 -Gis -D UINT_MAP -Fh &quot;$(IntDir)RayMaterialUintShader.h&quot; -Vn ray_material_uint_shader &quot;$(ProjectDir)dx12\RayMaterial.hlsl&quot;" />
   </Target>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Import Project="..\tools\msbuild\WebView2.targets" />
   <Target Name="RestoreVcpkgDependencies"
           BeforeTargets="PrepareForBuild"
           Condition="'$(DesignTimeBuild)' != 'true' and '$(SkipVcpkgRestore)' != 'true'">

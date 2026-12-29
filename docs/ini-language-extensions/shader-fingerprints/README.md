@@ -10,10 +10,18 @@ Use `FingerprintOverride` for commands, `FingerprintRegex` for a pattern gate an
 section prefixes. Putting a fingerprint key in a legacy `ShaderRegex` section
 could leave its commands unconditional on older versions.
 
+**Regenerate references when upgrading to the texture access layout.**
+The prefixes `sfp1-` and `sff1-` and the `.sfc` version number 1 are unchanged.
+Update the DLL and `ShaderFingerprintTool` together. Capture the original
+shaders again, regenerate Family tokens and replace the references in your INI.
+Earlier captures lack the required access data. The runtime rejects the
+entire selector if any individual or Family member uses the old layout,
+even when the shader hash matches. Hash-only rules are unchanged.
+
 ## Collect a reference
 
 1. In `[Hunting]`, set `marking_actions = fingerprint` before starting the game.
-   Mark the selected vertex or pixel shader to copy its `sfp1-` token.
+   Mark the selected VS, HS, DS, GS, PS or CS to copy its `sfp1-` token.
    This takes precedence over `clipboard` for shader marks. Keep any other
    desired marking actions on the same line.
 2. To collect a scene, set `capture_shader_fingerprints = 1` before shader
@@ -73,10 +81,12 @@ run = CommandListMap
 | Key | Meaning |
 | --- | --- |
 | `match_fingerprint` | Required. Up to 64 individual references of one stage, or one generated Family token. Duplicate individual tokens count once. |
+| `match_vs_fingerprint`, `match_hs_fingerprint`, `match_ds_fingerprint`, `match_gs_fingerprint`, `match_ps_fingerprint` | Optional in `FingerprintOverride`. Require one token per additional graphics stage on the same draw. All stages use the same `match_mode`. |
 | `match_mode` | `strict` by default. `family` allows more instruction changes. Both apply automatically. |
 | `hash`, `hash_dx12`, `hash_vulkan` | Optional exact alternative for the active API. A valid fingerprint selector and supported original are still required. |
 | `match_outputs` | Require the listed pixel outputs `o0` through `o7` with exact channel masks. Additional outputs are allowed by this constraint. |
 | `match_resources` | Space-separated exact counts for any of `cb sampler texture structured raw storage`. |
+| `map_resources` | Optional in `FingerprintOverride`. Resolve the listed reference slots on the selected shader. Requires an individual first reference and cannot be combined with `filter_index`. |
 | `match_cb_bytes`, `match_cb_used` | Require a constant buffer with the declared size or observed access extent in bytes. When both are specified the same buffer must satisfy both. An unknown range cannot satisfy a required value. |
 | `filter_index` | Override callback filter. Existing explicit filters take precedence. Conflicting values at the same fingerprint priority leave the fingerprint filter unset. |
 
@@ -85,6 +95,102 @@ A section matching both paths runs once. Separate matching sections can
 all contribute commands. Existing hash and pattern callbacks retain their
 order. Fingerprint overrides append Strict before Family. Moving a command
 into a hybrid section avoids duplicating it in a separate hash section.
+
+### Follow a resource when its slot changes
+
+Use the first individual `match_fingerprint` token as the reference for
+literal command slots. Regenerate it from a fresh capture to include texture
+read counts and output dependencies. A generated Family token has no designated reference slots.
+
+```ini
+[FingerprintOverrideTint]
+match_fingerprint = <pixel-token>
+map_resources = t5 cb0
+pre ResourceSavedTint = ref ps-t5
+pre ps-t5 = ref ResourceTint
+post ps-t5 = ref ResourceSavedTint
+```
+
+Here `ResourceTint` and `ResourceSavedTint` are mod-defined resources. If
+the sampled texture moves from `t5` to `t1`, the save, replacement and restore
+all use `ps-t1`. The requested constant buffer must also resolve uniquely.
+List only the slots that need to follow the shader. Unlisted slots and the
+other stage keep their original meaning. The mapping applies within the
+callback and command lists it runs. A nested texture override receives the
+physical `this` target and uses its own slot numbers.
+
+The runtime resolves all requested slots when linking the callback. A
+missing or ambiguous role disables the entire callback, even for an exact
+hash match. The criteria are texture dimension, scalar type, depth and
+sample count, filtered or gathered reads and direct loads. Structured
+buffers use stride, raw buffers use kind, and constant buffers require equal
+reported byte sizes. If two textures have the same profile, the runtime
+can distinguish them by the output channels they feed in straight-line
+code. A conditional discard that leaves only one path to the output
+can retain these roles. For example, one may supply red and green while the other supplies
+blue and alpha. If a profile is unique in the reference but occurs twice
+in the target, both target masks must be known and exactly one must
+match the reference. Missing or identical masks leave the mapping ambiguous.
+The runtime cannot infer material names such as albedo or normal from a
+channel mask. DXBC may report a shorter buffer than DXIL
+when the shader reads only its prefix.
+
+Use `t0` through `t127` and `cb0` through `cb13` on the primary stage.
+D3D uses space zero. Vulkan uses XXMI view and uniform buffer indices in
+declaration order. Multi-entry SPIR-V modules and vertex views subject to
+storage buffer reordering cannot supply those mappings. Use individual
+literal commands for mapped slots. Dynamic slot expressions, sampler and
+UAV slots, shader code and replacement binary bindings are outside this
+mapping.
+
+### Match multiple graphics stages on the same draw
+
+If a vertex shader is shared by several passes, select the pixel shader
+that identifies the intended pass on the same draw in `shader-draws.tsv`.
+
+```ini
+[FingerprintOverrideBlur]
+match_fingerprint = <vertex-token>
+match_ps_fingerprint = <horizontal-blur-pixel-token>
+handling = skip
+```
+
+For a pixel shader reference, use `match_vs_fingerprint` instead. The
+additional condition applies to pre and post commands, including when
+the primary shader matches by hash. A missing or ambiguous partner
+prevents execution. The other layout constraints apply to the primary
+shader. Use one individual token or, in Family mode, one Family token
+for the partner. Paired conditions cannot set `filter_index` or be used
+in `FingerprintFix` or `FingerprintRegex` sections.
+
+For example, this rule skips a draw only when the hull, domain and geometry
+shaders all match. Each companion must name a different stage from the primary.
+
+```ini
+[FingerprintOverridePatch]
+match_fingerprint = <hull-token>
+match_ds_fingerprint = <domain-token>
+match_gs_fingerprint = <geometry-token>
+handling = skip
+```
+
+### Match a compute dispatch
+
+Use the compute token directly. A dispatch has no companion graphics stages.
+On DX12, pre and post commands run once per intercepted Dispatch or
+ExecuteIndirect call with a compute signature. The latter may submit a batch
+of dispatches. The GPU determines the actual count, group dimensions and any
+root arguments supplied by the argument buffer. These values are unavailable
+to the CPU-side selector. Skipping the call skips the entire batch.
+
+The following rule requires exactly one storage resource.
+
+```ini
+[FingerprintOverrideCompute]
+match_fingerprint = <compute-token>
+match_resources = storage=1
+handling = skip
+```
 
 ## Gate a pattern
 
@@ -141,11 +247,29 @@ Commands in other sections are independent and can run when a fix fails.
 | DX12 | DXBC and DXIL | WARP and hardware, pixel shader with a retained graphics pipeline and binary replacement, DXIL pattern callback |
 | Vulkan | SPIR-V | Native graphics pipeline, pixel shader pattern callback, vertex and pixel replacement and reload |
 
-Version 1 accepts typed vertex and pixel shaders with known resources and
-5 to 4096 normalized operations. A vertex replacement that translated a test
+Version 1 accepts VS and PS with 5 to 4096 normalized operations.
+HS, DS and GS accept 3 to 4096 operations. CS accepts 3 to 8192 operations.
+These four stages require known resources and stage execution metadata.
+Mesh and amplification shaders are unsupported.
+
+The additional stages match within the original binary format. Include a
+reference for each target format when generating a Family. The execution
+data distinguishes compute workgroup sizes, geometry input and output
+primitives and limits, and tessellation modes and control points where
+declared. D3D patch constants and geometry stream signatures also participate
+in matching. A replacement must preserve the execution data.
+
+DX11 and DX12 WARP tests exercise HS, DS and GS together. DX12 tests also
+exercise compute callbacks and replacements in DXBC and DXIL. The Vulkan
+dispatch test covers compute callbacks. Vulkan compute replacements require
+a single entry point, a live pipeline layout and a pipeline with no extension
+chains, creation flags or specialization data. Compute callbacks do not
+provide Vulkan descriptor remapping.
+
+A vertex replacement that translated a test
 triangle matched direct rendering on DX11 DXBC and DX12 DXBC and DXIL with
 WARP and hardware. Validate vertex replacements on the target pipeline.
-Other stages, unresolved specialization, incomplete descriptor layouts and ambiguous public hashes
+Unresolved specialization, incomplete descriptor layouts and ambiguous public hashes
 cannot safely select automatic actions. A multi-entry Vulkan module may
 produce separate capture records. On SPIR-V 1.4 and later, declaration-only
 `FingerprintRegex` patterns use the selected entry's interface and resources
@@ -203,20 +327,90 @@ Recapture affected shaders if the reference predates these checks.
 
 SPIR-V input references include the type and identity of `VertexIndex`,
 `InstanceIndex` and `FragCoord`. Other built-in inputs prevent automatic
-selection and whole replacement. Recapture shaders with built-in inputs
-before using older SPIR-V references for native matching.
+selection and whole replacement.
 
 SPIR-V vertex references include position, point size, clip distances and
-cull distances, whether declared separately or in a built-in block. Recapture
-older SPIR-V references that omitted built-in outputs before using these rules.
+cull distances, whether declared separately or in a built-in block.
+
+DXIL supports single read-only raw buffer bindings (`ByteAddressBuffer`).
+Raw buffer arrays and writable raw buffers prevent automatic selection.
+
+Native matches check texture swizzles, operand modifiers and supported
+constant buffer reads in DXBC, sample component selections and uniform
+offsets in SPIR-V, and selected resource reads in DXIL. DXIL also requires
+equal constant buffer read counts. Changing offsets or sample coordinate
+calculations can require another reference even in Family mode.
+
+Both modes compare known Gather channels, array slices, explicit sampling
+levels and constant texel offsets. A dynamic value can leave that field
+unknown. Static constant buffer reads in DXBC and uniform loads in SPIR-V
+are collected independently of the vertex and pixel expression graph.
+
+For multiple textures, matching compares the distribution of sample and
+direct load counts by texture shape. When both shaders have complete output
+dependencies, it also compares which output components each texture feeds.
+Swapping physical slots preserves these roles. An unresolved texture handle
+prevents automatic texture slot mapping. Reading a known UAV in DXIL does
+not add a read to the SRV with the same register number.
 
 Native references take precedence for their format. Strict requires equal
 instruction counts by operation and at least 90% overlap of consecutive
-triples. Family requires 75% operation and 62.5% triple overlap. Both require
-compatible structure. When the target format has no reference, only selected
-pixel interfaces with strong common evidence qualify. Prefer at least one
-capture per target format. The [measurements and token layout](../../../tools/harness/shader-scope/fingerprint-measurements.md)
-describe the synthetic corpus and provisional thresholds.
+triples. Family normally requires 75% operation and 62.5% triple overlap.
+Both require compatible structure. When the target format has no reference,
+the runtime can recognize selected position transforms, vertex-ID geometry
+with texture loads, pixel shaders with direct loads or multiple samples,
+and traced multi-output and single-sample pixel shaders. The profiles
+compare system inputs, typed interfaces, resource shapes and normalized
+operations.
+
+Fresh captures also record selected dependencies between inputs, texture
+reads and outputs. The runtime can recognize the following cases across
+DXBC, DXIL and SPIR-V when it can trace the required values.
+
+- A vertex-ID switch writes constant components for each case and the
+  default path. Repeated reads of the same constant index in one 1D
+  texture at mip zero count once in this profile. It requires at least
+  two distinct indices.
+- A pixel shader tests both an input and a sampled channel before
+  discarding pixels. The profile compares the thresholds, sample
+  coordinates and color expressions, including supported branch merges.
+- A single-output shader without resources computes its result from
+  inputs and arithmetic. Vector operations and multiply-adds are compared
+  as scalar expressions for each output component.
+
+For multi-output pixel shaders without resources, Strict compares traced
+color expressions. Family can vary one full color output when at least
+three other full outputs agree. Across formats, include examples that
+demonstrate which output varies. With one native example, the varying
+output must change which channels depend on inputs or differ only by a
+positive final RGB scale on a computed value. In the latter case FXC may
+repack scalar writes. DXBC Family can accept lower overlap if all output
+expressions agree after removing the scale and the shader uses only
+unmodified moves, returns and the same counts of add, multiply and
+multiply-add operations.
+
+For supported UI and layered pixel shaders, native Family can also vary
+a positive final RGB scale while preserving the alpha expression, sample
+coordinates, buffer components and operation overlap. Strict and
+cross-format matching still compare the exact traced expressions.
+One texture may be sampled several times with one sampler and one
+constant buffer. A clamp is optional when the full expression is known.
+A matching layout alone cannot authorize a cross-format match.
+
+All three formats compare the X, Y and mip expressions of supported
+direct 2D texture loads. This can separate atlas layouts
+that have identical operation counts but use different tile sizes.
+Constant indices in a 1D parameter texture remain distinguishable when
+the shader also reads a 2D texture.
+
+Missing or conflicting expression evidence can reject a match even in
+Family mode. Unsupported control flow, reassociation
+and compiler optimizations can prevent recognition. Different shaders
+can still share the observed features. Use Strict when a small change
+such as an extra alpha multiplier must distinguish two passes. Verify
+both examples before enabling a rule. Prefer at least one capture per
+target format. The [measurements and token layout](../../../tools/harness/shader-scope/fingerprint-measurements.md)
+describe the tested cases and provisional thresholds.
 
 The runtime analyzes an original on first observation and keeps the original
 and summary in process memory. The registry uses `shader_cache_memory_mb`

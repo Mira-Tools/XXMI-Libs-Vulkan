@@ -42,20 +42,81 @@ def compile_cases(output, fxc, dxc, spirv_fixtures):
     records = []
     for fmt in ("dxbc", "dxil", "spirv"):
         cases = list(CASES)
+        cases.append(("interleaved", "splitPS", "INTERLEAVE", "split", "compatibility"))
+        for name in ("gather", "slice", "lod", "offset", "offsetOrder", "reads"):
+            cases.extend((f"{name}-{i}", name + "PS", f"VARIANT={i}", name, "compatibility") for i in (0, 1))
+        if fmt == "dxbc":
+            cases.extend((f"precision-{i}", "precisionPS", f"INTERMEDIATE={typ}", "precision", "compatibility")
+                         for i, typ in enumerate(("float4", "min16float4")))
+        if fmt == "dxil":
+            cases.extend((f"cubeOffset-{i}", "cubeOffsetPS", f"VARIANT={i}", "cubeOffset", "compatibility")
+                         for i in (0, 1))
+        for row in (0, 1):
+            cases.append((f"row-{row}", "rowCS", f"ROW={row}", "row", "compatibility"))
+            if fmt == "dxbc":
+                cases.append((f"long-{row}", "longPS", f"ROW={row}", "long", "compatibility"))
+        for stage in ("CS", "GS", "HS", "DS"):
+            cases.append((stage.lower(), "stage" + stage, "COMPUTE" if stage == "CS" else None,
+                          stage, "compatibility"))
+        for name, entry, variant in (
+                ("quad", "quadVS", "FLIP"), ("plain", "plainPS", "SWAP"),
+                ("plain-vertex", "plainVS", None), ("cut", "cutPS", "HIGH_THRESHOLD"),
+                ("split", "splitPS", "REVERSE"), ("weightedLoads", "weightedLoadsPS", "SWAP"),
+                ("product", "productPS", "REGROUP")):
+            cases.append((name, entry, None, name, "compatibility"))
+            if variant:
+                cases.append((name + "-variant", entry, variant, name, "compatibility"))
+        cases.append(("layers", "layersPS", None, "layers", "compatibility"))
+        cases.append(("quad-default", "quadVS", "OTHER_DEFAULT", "quad", "compatibility"))
+        cases.append(("cut-uv", "cutPS", "OTHER_UV", "cut", "compatibility"))
+        cases.append(("cut-color", "cutPS", "OTHER_COLOR", "cut", "compatibility"))
+        cases.append(("filtered", "layersPS", "BOTH_FILTERED", "filtered", "compatibility"))
+        cases.extend((f"atlas-{n}", "atlasPS", f"COLUMNS={n}", "atlas", "compatibility") for n in (4, 6))
+        cases.extend((f"blur-{axis}", "blurPS", f"AXIS={axis}", "blur", "compatibility") for axis in ("xy", "yx"))
+        cases.extend((f"tint-{n}", "tintPS", f"TINT={n}", "tint", "compatibility") for n in ("0.5", "0.75"))
+        if fmt == "spirv":
+            cases.append(("sync", "syncCS", "SYNC", "sync", "compatibility"))
         if fmt != "spirv":
+            cases.append(("clipDistance", "clipDistancePS", None, "clipDistance", "compatibility"))
+            cases.append(("clipDistance-variant", "clipDistancePS", "SWAP", "clipDistance", "compatibility"))
+            cases.extend((f"color-{n}", "mapPS", f"COLOR_SCALE={n}", "map", "compatibility") for n in ("0.5", "0.75"))
+            cases.append(("split-alpha", "splitPS", "ALPHA_TEST", "split", "compatibility"))
+            cases.append(("packed", "packedPS", None, "packed", "compatibility"))
+            cases.append(("other-light", "mapPS", "OTHER_LIGHT", "other-light", "compatibility"))
+            cases.append(("other-mask", "musicPS", "OTHER_MASK", "other-mask", "compatibility"))
+            cases.append(("dispatch", "dispatchCS", "DISPATCH", "dispatch", "compatibility"))
+            cases.append(("shifted", "musicPS", "SHIFTED", "music", "compatibility"))
+            cases.append(("triangle", "triangleVS", None, "triangle", "compatibility"))
+            cases.extend((f"channel-{c}", "channelPS", f"CHANNEL={c}", "channel", "compatibility") for c in "rg")
             cases.extend((f"msaa{n}", "msaaPS", f"MSAA={n}", "msaa", "compatibility") for n in (2, 4))
         if fmt == "dxil":
+            cases.append(("dimensions", "dimensionsCS", "DIMENSIONS", "dimensions", "compatibility"))
+            cases.extend((name, "mixedCS", "DIMENSIONS", "mixed", "compatibility")
+                         for name in ("mixed", "mixed66"))
+            cases.append(("lookup", "lookupPS", "LOOKUP", "lookup", "compatibility"))
+            cases.append(("raw", "fetchVS", "RAW_VS", "raw", "compatibility"))
             cases.extend((name, "storagePS", f"STORAGE={mode}", "storage", "compatibility")
                          for mode, name in enumerate(("storage", "counter", "ordered", "coherent")))
         for name, entry, define, family, split in cases:
             stage = entry[-2:].lower()
             profile = stage + ("_5_0" if fmt == "dxbc" else "_6_0")
+            if name == "mixed66":
+                profile = "cs_6_6"
             args = [fxc if fmt == "dxbc" else dxc, "-nologo", "-O3", "-T", profile, "-E", entry]
             if define:
                 args += ["-D", define]
             if fmt == "spirv":
                 args += ["-spirv"]
+            if entry == "syncCS":
+                args.append("-fspv-entrypoint-name=main")
             variants = [(name, split, [])]
+            if entry.startswith("stage"):
+                variants.append((name + "-variant", split, ["-D", "VARIANT"]))
+            if name == "dispatch":
+                variants.append(("dispatch-fix", split, ["-D", "REPLACE"]))
+                variants.append(("dispatch-incompatible", split, ["-D", "REPLACE", "-D", "WIDE"]))
+            if name == "atlas-4":
+                variants.append(("atlas-opacity", split, ["-D", "OTHER_OPACITY"]))
             if name == "music" and fmt == "spirv":
                 variants.append(("secondary", "compatibility", ["-D", "SECONDARY"]))
             if name == "instance" and fmt == "spirv":
@@ -81,10 +142,11 @@ def compile_cases(output, fxc, dxc, spirv_fixtures):
                 if fmt == "spirv" and spirv_fixtures:
                     shutil.copyfile(spirv_fixtures / path.name, path)
                 else:
-                    subprocess.run([*args, *flags, "-Fo", path, Path(__file__).with_name("fingerprint.hlsl")],
+                    source = "stages.hlsl" if entry.startswith("stage") or entry in ("dispatchCS", "syncCS") else "fingerprint.hlsl"
+                    subprocess.run([*args, *flags, "-Fo", path, Path(__file__).with_name(source)],
                                    check=True, stdout=subprocess.DEVNULL)
                 records.append(dict(file=path.name, format=fmt, stage=stage,
-                                    entry=entry if fmt == "spirv" else None,
+                                    entry=("main" if entry == "syncCS" else entry) if fmt == "spirv" else None,
                                     hash=fnv64(path.read_bytes()), family=family,
                                     split=subset))
     for variant, flags in (

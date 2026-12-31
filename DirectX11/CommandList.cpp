@@ -20499,12 +20499,8 @@ static bool reads_resource_contents(ResourceCopyTargetEvaluationMode mode)
 	return ((unsigned)mode & contents) != 0;
 }
 
-static bool is_frame_state_target(const ResourceCopyTarget &target)
+static bool has_frame_state_arguments(const ResourceCopyTarget &target)
 {
-	using Target = ResourceCopyTargetType;
-	if (target.type != Target::EMPTY && target.type != Target::CUSTOM_RESOURCE
-	    && target.type != Target::POOL && target.type != Target::VARIABLE)
-		return false;
 	if (reads_resource_contents(target.evaluation_mode))
 		return false;
 	for (const MemberArg &arg : target.member_args) {
@@ -20513,6 +20509,14 @@ static bool is_frame_state_target(const ResourceCopyTarget &target)
 	}
 	return (!target.pool_dynamic_index_expression || is_frame_state_expression(target.pool_dynamic_index_expression->evaluatable.get()))
 		&& !target.slot_expression && !target.range_start && !target.range_end && !target.slot_filter;
+}
+
+static bool is_frame_state_target(const ResourceCopyTarget &target)
+{
+	using Target = ResourceCopyTargetType;
+	return (target.type == Target::EMPTY || target.type == Target::CUSTOM_RESOURCE
+		|| target.type == Target::POOL || target.type == Target::VARIABLE)
+		&& has_frame_state_arguments(target);
 }
 
 static bool is_frame_state_expression(const CommandListEvaluatable *node)
@@ -20648,14 +20652,7 @@ static bool is_frame_work_target(const ResourceCopyTarget &target)
 	default:
 		return false;
 	}
-	if (reads_resource_contents(target.evaluation_mode))
-		return false;
-	for (const MemberArg &arg : target.member_args) {
-		if (arg.resource || arg.filter || (arg.expression && !is_frame_state_expression(arg.expression->evaluatable.get())))
-			return false;
-	}
-	return (!target.pool_dynamic_index_expression || is_frame_state_expression(target.pool_dynamic_index_expression->evaluatable.get()))
-		&& !target.slot_expression && !target.range_start && !target.range_end && !target.slot_filter;
+	return has_frame_state_arguments(target);
 }
 
 // One of the copies of a batch. A chain of conditions the optimiser folded

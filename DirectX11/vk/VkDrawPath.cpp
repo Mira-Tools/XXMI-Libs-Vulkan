@@ -8729,7 +8729,9 @@ static PublishedBuffer *mesh_binding(VkBuffer buffer, UINT slot)
 	return entry;
 }
 
-ID3D11Buffer* VkScopeMeshVertexBuffer(UINT slot, UINT *stride)
+// LOD and mesh matching need the allocation and its region cache. The
+// binding-relative buffer shown to a mod by VkScopeVertexBuffer has neither.
+static PublishedBuffer *mesh_vertex_binding(UINT slot, UINT *stride)
 {
 	if (!scope || slot >= MAX_VBS)
 		return nullptr;
@@ -8743,7 +8745,13 @@ ID3D11Buffer* VkScopeMeshVertexBuffer(UINT slot, UINT *stride)
 	if (!binding)
 		return nullptr;
 	*stride = pipeline.vb_strides[slot];
-	return binding->object;
+	return binding;
+}
+
+ID3D11Buffer* VkScopeMeshVertexBuffer(UINT slot, UINT *stride)
+{
+	auto *binding = mesh_vertex_binding(slot, stride);
+	return binding ? binding->object : nullptr;
 }
 
 ID3D11Buffer* VkScopeIndexBuffer(DXGI_FORMAT *format)
@@ -13537,12 +13545,13 @@ static const LodMesh *split_component(const CmdState &state, UINT count, LodProg
 	for (UINT i = 0; i < 3; ++i) {
 		UINT stride;
 		const auto begin = state.vb_offsets[i];
-		if (!VkScopeVertexBuffer(i, &stride))
+		auto *entry = mesh_vertex_binding(i, &stride);
+		if (!entry || !stride)
 			return nullptr;
 		sizes[i] = region.component_vertices * stride;
 		if (written_before(state.index_writes, state.vbs[i], begin, sizes[i], &hashes[i]))
 			return nullptr;
-		hashes[i] = region_hash(state.vbs[i], scope->vertex_bindings[i], begin, sizes[i], state.index_writes);
+		hashes[i] = region_hash(state.vbs[i], entry, begin, sizes[i], state.index_writes);
 		if (!hashes[i])
 			return nullptr;
 	}
@@ -13709,9 +13718,9 @@ static std::optional<LodObservation> observe_indexed_draw(const CmdState &state,
 	uint64_t serial = 0;
 	for (UINT i = 0; i < 3; ++i) {
 		const UINT slot = inputs[i];
-		if (!VkScopeVertexBuffer(slot, &strides[i]) || !strides[i])
+		auto *entry = mesh_vertex_binding(slot, &strides[i]);
+		if (!entry || !strides[i])
 			return {};
-		auto *entry = scope->vertex_bindings[slot];
 		const auto begin = state.vb_offsets[slot], end = entry->object->r.desc.Width;
 		if (begin >= end || end - begin > 32 * 1024 * 1024)
 			return {};
@@ -13876,8 +13885,11 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 	// set back what it bound, after. Not when what it bound is what the game
 	// has (set back already, or only read), and the game's is drawn when it
 	// cannot be made, so that it is drawn once either way. Not with
-	// vk_draw_bound = 0, which leaves the game's draw as it was before this.
-	if (!hunting_only && G->vk_draw_bound && dx12_shim->shim_context->mGraphicsChanged && !c.call_info.skip && stats.mod_draws == mod_draws_before
+	// vk_draw_bound = 0, which leaves the game's draw as it was before this,
+	// and not for a mesh the LOD0 of a mod stands in for, whose buffers are
+	// not for the counts of this draw.
+	bool drawn_bound = false;
+	if (!hunting_only && G->vk_draw_bound && !c.lod_mesh && dx12_shim->shim_context->mGraphicsChanged && !c.call_info.skip && stats.mod_draws == mod_draws_before
 	    && !opened.mod_draws_failed && mod_binds_for_game_draw(dx12_shim->shim_context->mState)) {
 		const size_t drawn = mod_draws.size();
 
@@ -13885,6 +13897,9 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 		VkScopeDraw(indexed, {&bound, 1});
 		if (!opened.mod_draws_failed && mod_draws.size() > drawn) {
 			c.call_info.skip = true;
+			drawn_bound = true;
+			if (c.lod_plan && dx12_shim->shim_context->mState->vbs[c.lod->slots.blend] == c.lod_plan->weights->resource)
+				c.lod->submission = LodSubmission::Blend;
 			stats.bound_draws++;
 			note_bound_draw(true);
 		} else {
@@ -13971,20 +13986,25 @@ bool VkModsDraw(VkCommandBuffer cmd, bool indexed, uint32_t count, uint32_t inst
 		mod_batches.clear();
 		mod_draws.clear();
 		draw_game();
-		if (c.lod) {
-			if (!state->lod)
-				state->lod = std::make_shared<LodBatch>();
-			state->lod->append({&*c.lod, 1});
-		}
+	}
+	// The mesh of the game is submitted too when what a mod bound for it is
+	// drawn in its place. Without it here, a LOD has no source to go back to.
+	if (c.lod && (game_drawn || drawn_bound)) {
+		if (!state->lod)
+			state->lod = std::make_shared<LodBatch>();
+		state->lod->append({&*c.lod, 1});
 	}
 
 	perf_before = __rdtsc();
 	dx12_shim->hacker_context->Dx12AfterDraw(c);
 	dx12_perf.after_draw_ticks += __rdtsc() - perf_before;
+	// Just the game's draw as the mod bound it, with none of a post list
+	const bool only_bound = drawn_bound && mod_draws.size() == 1;
 	const bool recorded_remaining_draws = record_mod_draws();
+	const bool only_game = only_bound ? recorded_remaining_draws : game_drawn && !recorded_pre_draws && !recorded_remaining_draws;
 	if (c.call_info.mesh_generation && !c.call_info.mesh_recovery && !opened.mod_draws_failed && (c.call_info.mesh_source ?
 	    c.call_info.mesh_draw && !game_drawn && recorded_remaining_draws :
-	    game_drawn && !recorded_pre_draws && !recorded_remaining_draws && !c.lod_plan && !c.lod_mesh))
+	    only_game && !c.lod_plan && !c.lod_mesh))
 		state->mesh->submissions.append({c.call_info.mesh_generation, c.call_info.mesh_slot});
 	if ((recorded_pre_draws || recorded_remaining_draws) && ShimNative())
 		reads_shim(VkShimDrawValue());

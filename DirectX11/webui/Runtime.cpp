@@ -1,4 +1,5 @@
 #include "../Globals.h"
+#include "../IniHandler.h"
 #include "../Override.h"
 #include "../WindowInput.h"
 #include "../desktop/Channel.h"
@@ -40,7 +41,7 @@ void write(CommandListVariable *var, float value)
 	LogVariableWrite(&var->fval);
 	var->fval = value;
 	if (var->flags & VariableFlags::PERSIST)
-		G->user_config_dirty = true;
+		MarkPersistentVariableDirty(var);
 }
 
 bool valid(const Domain &domain, float value)

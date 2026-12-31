@@ -3,17 +3,32 @@
 #include "TextureDHash.h"
 #include "../DHashRect.h"
 
+#include <memory>
 #include <unordered_set>
 #include <vector>
 
 #include "BufferHash.h"
+#include "../mesh/Runtime.h"
 #include "CmdState.h"
 #include "RayTrace.h"
 #include "SkinMeshTracker.h"
 #include "TextureHash.h"
 
+struct Dx12DeferredWrites;
 class Dx12Device;
 class Dx12DescriptorSpan;
+
+inline Mesh::Input Dx12SkinInput(const Mesh::Producer &producer, const SkinTexcoord &uv,
+	const SkinObservation::Fingerprint &fetch)
+{
+	Mesh::Input input{};
+	input.format = {LodBackend::Dx12, {0, 1, 2}, 1, fetch.uv_format, {producer.stride, 0, uv.stride}, producer.shader};
+	input.range = {uv.index.first, uv.index.count, 0};
+	input.width = uv.index.width;
+	input.views = {{producer.position, {fetch.versions[0], uv.hash, uv.data_hash, uv.bytes}, producer.blend,
+		{fetch.versions[1], uv.index.hash, uv.index.data_hash, uv.index_bytes}}};
+	return input;
+}
 
 struct Dx12Transition {
 	ID3D12Resource *resource;
@@ -64,6 +79,26 @@ public:
 	Dx12CmdState mState;
 	Dx12RayRecording mRays;
 	std::vector<SkinObservation> mSkinObservations;
+	LodBatch mLod;
+	struct MeshProof {
+		Mesh::Ticket ticket;
+		UINT64 *predicate = nullptr;
+		uint32_t hash = 0;
+		struct Source {
+			UINT64 address, serial, version;
+			bool operator==(const Source &) const = default;
+		};
+		std::array<Source, 4> sources;
+		uint32_t source_mask = 15;
+		const UINT64 *prerequisite = nullptr;
+		bool visible(ID3D12CommandQueue *queue) const;
+	};
+	std::array<MeshProof, 16> mMeshProofs;
+	std::array<uint16_t, 16> mBufferProofMasks{};
+	UINT mMeshCount = 0;
+	std::weak_ptr<const Mesh::Program> mSkinProgram;
+	std::weak_ptr<struct LodProgram> mLodProgram;
+	uintptr_t mLodDevice = 0;
 	struct SkinCheck {
 		size_t observation;
 		Dx12Ray::Range source;
@@ -104,6 +139,8 @@ public:
 	// The value of the shim's fence that says what the mods had done for
 	// this list has been executed, see Dx12ShimQueueWaits
 	UINT64 mShimFence;
+	std::unique_ptr<Dx12DeferredWrites> mDeferredWrites;
+	void DiscardWrites();
 	// The queue the list was last executed on, which is taken for the one
 	// it will be executed on again. Not referenced, only compared.
 	ID3D12CommandQueue *mQueue;

@@ -1,5 +1,8 @@
 # Desktop channel protocol, version 1
 
+> [!NOTE]
+> **[Fork extension](../README.md#nahida-desktop-integration)** — The desktop channel requires XXMI-Libs-Package-Forked. Upstream XXMI does not provide this protocol.
+
 The channel connects Nahida Desktop to the forked 3DMigoto DLL running inside a
 game. The DLL is the server and the desktop is its only client. This repository
 keeps the v1 codec test vectors in `testdata/desktop-channel/v1`.
@@ -89,6 +92,10 @@ All integers are little-endian. A frame is:
   - bit 12 `TRIGGER_BINDING` supports logical INI key actions on D3D11, D3D12 and Vulkan.
   - bit 13 `SWEEP_BINDINGS` identifies conditional bindings and incomplete cycle values.
   - bit 14 `BINDING_RESULT` allows lookup of completed binding operations.
+  - bit 15 is reserved for the unpaged development protocol.
+  - bit 16 `RENDER_DIAGNOSTICS` enables paged D3D12 render failure and queue history.
+  - bit 17 `SHADER_ANALYSIS` supports live shader lookup, comparison and selector generation.
+  - bit 18 `LOD_DIAGNOSTICS` enables [LOD decisions](common-lod.md) on D3D11, D3D12 and Vulkan.
   - Other bits are reserved.
 - **Error** answers the request with the same `request_id`. Codes used in
   version 1:
@@ -260,7 +267,44 @@ On D3D11, only the swap chain driving the channel advances the recording. The ca
 
 During a Desktop capture, D3D11 copies mapped data and D3D12 and Vulkan resolve readbacks on the capture path. The runtime retains CPU copies up to the configured byte and resource limits and submits resource file writes to a worker after the log closes. Saving includes outstanding GPU reports and worker completion. Cancellation skips remaining writes. Completed files are retained. The byte limit does not cover staging overhead, logs or text expansion on disk.
 
+### Shader analysis
+
+Bit 17 is independent of hunting and frame capture. Only send the messages below when advertised. Status alone starts no worker. A bounded worker handles analysis outside Present. Replies use the original request ID. The client serializes an upload, its consuming request and any download as a single transaction per game.
+
+Fields use the v1 wire types in the order below. `ids` means `u64[u16]`, `str` is the ordinary UTF-8 string and `bytes` means `u8[u32]`.
+
+| Type | Direction | Payload |
+|---|---|---|
+| `0x78 ShaderAnalysis` | request | `u8 action, u64 id` |
+| `0x79 ShaderAnalysisState` | reply | `bool active, u8 scan, u64 generation, u32 registered, ready, pending, unsupported, insufficient, ambiguous, dropped, missing, u64 retained` |
+| `0x7a ShaderQuery` | request | `u64 upload, generation, reference, hash, str stage, format, u8 mode, bool near, inspect, str outputs, resources, cbBytes, u32 offset, u16 limit, ids scope` |
+| `0x7b ShaderCompare` | request | `u64 upload, reference, candidate, str slots` |
+| `0x7c ShaderRule` | request | `u64 upload, generation, u8 mode, bool validate, u32 offset, u16 limit, ids include, exclude, review, scope` |
+| `0x7d ShaderPage` | reply to query, compare or rule | `u64 generation, artifact, u32 size, evaluated, total, expected, inconclusive, bool incomplete, str stage, bool tested, str outputs, resources, u32 cbBytes, cbUsed, ShaderRow[u16] rows, ShaderSlot[u16] mappings` |
+| `0x7e ShaderArtifact` | request and reply | `u64 id, u32 size, offset, bytes data` |
+| `0x7f ShaderCancelRequest` | one-way | `u32 target` (request ID of a query, comparison or rule) |
+
+`ShaderRow` is `u64 id, hash, str stage, format, entry, status, u32 operations, bool portable, u32 textures, samplers, constants, bool resourcesKnown, u32 structured, raw, storage, str outputs, bool strict, family, str decision, u16 operationOverlap, tripleOverlap`. Overlaps are thousandths only for `native` and `operations`. A `common` match has no native score. Empty decision means no comparison. `ShaderSlot` is `u32 logical, physical`; slots 0–127 denote textures and 128–141 constant buffers. `slots` is a space-separated selection, empty for no mapping or `*` for all reference slots. Each requested slot resolves independently; `UINT32_MAX` means unresolved.
+
+- `ShaderAnalysis` actions: 0 status (ID zero allowed), 1 begin, 2 end, 3 cancel. Use a distinct nonzero ID on begin and retain it for control. One live collection per channel, up to five minutes. `scan` describes the retained-original scan: 0 not started, 1 collecting, 2 complete, 3 cancelled, 4 failed. A complete scan can have gaps. `missing` counts unavailable sources; DX11 counts distinct registered hashes without retained bytecode or an existing registry entry. Without active collection and a completed scan, runtime coverage is incomplete. Ending collection releases only the Desktop observer. A request cancellation targets only its queued or running job; a late cancellation is ignored. `retained` is registry memory in bytes. Unknown coverage must not be treated as a negative match.
+- `ShaderQuery` and rule validation use a zero-based offset and limit 1–200. Omit filters with zero or empty fields. Reuse a nonzero generation on subsequent pages; restart on `STALE_SNAPSHOT`. Requests using only imported records return zero and do not depend on the runtime registry. Empty scope selects the runtime. A nonempty scope restricts the candidate IDs. Formats are `dxbc`, `dxil`, `spirv`. Modes 0 and 1 are strict and family. `near` also includes operation rejections; it never changes the matcher. `inspect` requires a hash and returns a record artifact for a unique original. Compare returns reference and candidate in that order.
+- `ShaderRule` takes up to 64 inclusions and 512 exclusions plus review records of one stage. Conflicting labels, unsupported required references and unclassified exclusions fail. Generation returns an INI selector body without a section header and review rows. Validation reruns the generator with identical labels and evaluates the selector without activating it. `expected` counts included matches by hash, entry point and features, independent of process-local record IDs. `inconclusive` counts evaluated candidates with insufficient evidence or ambiguous identity. These are not confirmed rejections. `incomplete` also covers gaps outside the evaluated set.
+- `ShaderArtifact` transfers at most 256 KiB per chunk. Upload a concatenation of `u32 byteCount` and exact `.sfc` bytes for each record (up to 4 MiB each, 8192 records, 32 MiB overall). Start at offset zero with a new nonzero ID. Acknowledgements have empty data and the next offset. The next query, compare or rule consumes the complete upload by ID. Imported IDs have bit 63 set and the zero-based record index in the remaining bits. They are private to that request and never enter the live registry. Use zero upload ID when no external records are needed.
+- To read an artifact (up to 8 MiB), send the returned ID and size, current offset and empty data. Check all three echoed fields and exact chunk length before accepting the bytes. Read through the last chunk before issuing another request. Ending collection does not discard transfers. Replacing a transfer or disconnecting discards temporary data. No shader bytecode, file paths or commands are accepted by these messages.
+
 ### Profiling
+
+`RenderDiagnostics` (0x76) carries u8 action (0 query, 1 begin, 2 end, 3 cancel), nonzero u64 job ID, u8 mode (1 failures, 2 failures and successful dependency decisions, 3 LOD), u32 duration in ms, u64 after, u16 limit and bool queues. Modes 1 and 2 require bit 16 on D3D12. Mode 3 requires bit 18. Supply mode and duration (1–120000 ms) on begin. One recording runs per connection independently of frame analysis. End or timeout freezes the history. Results expire five minutes later or on replacement, cancellation or disconnect.
+
+Only queries accept paging fields. A zero limit requests a summary. A limit of 1–128 requests events with sequence greater than `after`. Set `queues` to restrict the page to `dependency`, `cannot_wait` and `queue`. Start at zero and continue with `next_after` for the same filter. The cursor can advance past filtered events.
+
+`RenderDiagnosticState` (0x77) carries u8 mode, bool recording, u32 elapsed ms, u64 failure count, u64 successful dependency count, u64 next_after, bool more, a u16-counted list of retained counts (stage string, reason string, u16 count) and a u16-counted list of events. Counts cover both histories regardless of the filter or page. Subtract retained counts from their respective totals to detect overwritten history.
+
+Each event carries u64 sequence, u64 frame, u32 elapsed ms, stage and reason strings, four u32 IDs (command list, producer queue, consumer queue, fence) and u64 required and observed completed fence values. IDs correlate addresses within the recording and can be reused if the object is replaced at the same address. Zero means unavailable, including after 4096 distinct IDs. The runtime sends no addresses.
+
+Events share one increasing sequence. Modes 1 and 2 retain the latest 256 failure events. Mode 2 also retains the latest 4096 `dependency` events in a separate buffer. The stages `prepare`, `dispatch`, `skin`, `draw` and `fallback` can describe different failures in a single operation. The stages `cannot_wait` and `queue` record rejected waits and queue failures. A reachability probe alone does not count as a rejected wait. A successful wait submission establishes ordering. GPU execution may still be pending.
+
+Only mode 3 appends u64 configuration generation, u64 shader hash, four u32 hashes (index, output or position, UV, Blend) and u32 candidate count to each event. It uses the dependency count and buffer for the latest 4096 `lod` events, including held decisions. Reasons prefixed with `mesh_` report [mesh fingerprint](mesh-fingerprints.md) events with the mesh configuration generation. Queue queries return no mode 3 events. A selected candidate can fail before submission. A submission event records CPU submission only.
 
 `Profile` (0x74) carries u8 action (0 query, 1 begin, 2 stop, 3 cancel), nonzero u64 job ID, u16 frames (1–8192), u16 warmup (0–4096), u32 duration in ms (0–120000, zero disables the time limit), u8 flags (1 presenting thread CPU, 2 detailed scopes), u16 offset and u16 limit (up to 512). Only one job runs at a time per connection. Stop retains samples. Cancel discards unfinished data. The runtime checks expiry at Present after 180 seconds. Reconnection invalidates job IDs.
 

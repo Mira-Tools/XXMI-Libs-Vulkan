@@ -1,5 +1,7 @@
 #include "../vk/shim/VkShimBridge.h"
 #include "ShimContext.h"
+#include "../desktop/RenderDiagnostics.h"
+#include "../Globals.h"
 #include "../CommandSimd.h"
 #include "../CommandList.h"
 
@@ -153,19 +155,8 @@ void STDMETHODCALLTYPE ShimContext::ClearState()
 	}
 	assign(mState->ib, (ID3D11Buffer*)NULL);
 
-	// The stages are as ResetState would leave them by now, and they are
-	// most of the state: this runs after every draw a mod changed
+	// Avoid clearing the shader stages twice after every draw changed by a mod.
 	memset(&mState->cs_uavs, 0, sizeof(*mState) - offsetof(ShimState, cs_uavs));
-	mState->game_rtv_limit = ARRAYSIZE(mState->rtvs);
-	for (FLOAT &factor : mState->blend_factor)
-		factor = 1.0f;
-	mState->sample_mask = 0xffffffff;
-	mChanged = true;
-}
-
-void ShimContext::ResetState()
-{
-	memset(mState, 0, sizeof(*mState));
 	mState->game_rtv_limit = ARRAYSIZE(mState->rtvs);
 	for (FLOAT &factor : mState->blend_factor)
 		factor = 1.0f;
@@ -975,8 +966,10 @@ bool ShimContext::DispatchOnList(const ShimState *state, Dx12GraphicsCommandList
 		    && ShimOverwritesTexture2D(*shader, *view, x, y, z))
 			overwrite = view;
 	}
-	if (game_list && !Dx12ScopeBeginPipelineChange())
+	if (game_list && !Dx12ScopeBeginPipelineChange()) {
+		DesktopDiagnostics::Record(G->frame_no, {"dispatch", "pipeline_change", game_list});
 		return false;
+	}
 	std::optional<Dx12GameListResources> game;
 	if (game_list)
 		game.emplace(game_list);
@@ -1011,6 +1004,7 @@ void ShimContext::RecordDispatch(UINT x, UINT y, UINT z)
 	bool prepared;
 	if (Dx12InDrawScope()) {
 		if (!mState->stages[DX12_STAGE_CS].shader) {
+			DesktopDiagnostics::Record(G->frame_no, {"dispatch", "missing_shader"});
 			Dx12ScopeUnsupported("to dispatch without a compute shader of its own");
 			return;
 		}

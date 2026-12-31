@@ -53,10 +53,22 @@ HackerInputLayout::HackerInputLayout(
 {
 	mElements.resize(numElements);
 	mSemanticNames.resize(numElements);
+	mMeshInputs = Mesh::Declaration::parse(pElements, numElements);
 
+	UINT next = 0;
 	for (UINT i = 0; i < numElements; ++i)
 	{
 		mElements[i] = pElements[i];
+		const auto &element = pElements[i];
+		const auto slot = element.InputSlot;
+		if (slot < D3D11_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) {
+			auto &slots = element.InputSlotClass == D3D11_INPUT_PER_INSTANCE_DATA ? mInstanceSlots : mVertexSlots;
+			slots |= 1u << slot;
+			if (slot == 1) {
+				input_element_offset(element, next);
+				mUVExtent = (std::max)(mUVExtent, next);
+			}
+		}
 
 		if (pElements[i].SemanticName)
 		{
@@ -75,6 +87,42 @@ HackerInputLayout::HackerInputLayout(
 		memcpy(mShaderSignature.data(), shaderSignature, signatureSize);
 
 	mLayoutHash = hash ? hash : CalculateInputLayoutHash(pElements, numElements, shaderSignature, signatureSize);
+}
+
+ID3D11InputLayout *HackerInputLayout::SplitBlendLayout(ID3D11Device *device, UINT uvStride)
+{
+	// Some indexed passes append ushort4 indices and float4 weights to the UV stream.
+	// Read both from the same 32-byte blend buffer that produced the replacement pose.
+	if (mUVExtent != uvStride + 24)
+		return nullptr;
+	// Only the device's immediate context uses this cache.
+	if (mSplitBlendChecked)
+		return mSplitBlend.Get();
+	mSplitBlendChecked = true;
+	auto elements = mElements;
+	bool indices = false, weights = false;
+	UINT next = 0;
+	for (auto &element : elements) {
+		if (element.InputSlot != 1)
+			continue;
+		input_element_offset(element, next);
+		if (next <= uvStride)
+			continue;
+		if (!indices && next == uvStride + 8 && element.Format == DXGI_FORMAT_R16G16B16A16_UINT) {
+			indices = true;
+			element.Format = DXGI_FORMAT_R32G32B32A32_UINT;
+			element.AlignedByteOffset = 16;
+		} else if (!weights && next == mUVExtent && element.Format == DXGI_FORMAT_R32G32B32A32_FLOAT) {
+			weights = true;
+			element.AlignedByteOffset = 0;
+		} else {
+			return nullptr;
+		}
+		element.InputSlot = 2;
+	}
+	if (indices && weights)
+		device->CreateInputLayout(elements.data(), GetElementCount(), GetShaderSignature(), GetShaderSignatureSize(), &mSplitBlend);
+	return mSplitBlend.Get();
 }
 
 HackerInputLayout::~HackerInputLayout()

@@ -5,6 +5,7 @@
 
 #include <intrin.h>
 #include <d3d11_1.h>
+#include <wrl/client.h>
 
 #include "Dx12Common.h"
 
@@ -391,6 +392,31 @@ void Dx12ShimPinsInherited(Dx12GraphicsCommandList *list, Dx12GraphicsCommandLis
 // A write still pending on another list must complete before it can be read.
 bool Dx12ShimUseOnGameList(ShimResource *resource, Dx12GraphicsCommandList *list);
 
+// The destination queue is known only at submission. The preserving copy
+// and every operation consuming its result share one decision on each replay.
+struct Dx12DeferredWrites {
+	struct Dependency {
+		Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+		UINT64 value;
+	};
+	struct Rename {
+		Microsoft::WRL::ComPtr<ID3D11Resource> owner;
+		ID3D12Resource *before, *after;
+		UINT64 prior_frame, version;
+	};
+	Dx12GraphicsCommandList *list = nullptr;
+	std::vector<Dependency> dependencies;
+	std::vector<Rename> renames;
+	ID3D12Resource *predicate;
+	UINT64 offset, *enabled;
+	bool published = false;
+	bool bound = false;
+	UINT guarded_reads = 0;
+	bool Contains(ID3D12Resource *resource) const;
+	void SelectBackings(bool execute);
+	void Submit(ID3D12CommandQueue *queue);
+};
+
 class Dx12GameListResources {
 	struct Access {
 		ID3D12Resource *resource;
@@ -401,6 +427,7 @@ class Dx12GameListResources {
 	std::vector<Access> accesses;
 	std::vector<D3D12_RESOURCE_BARRIER> restores;
 	std::vector<ShimResource*> writes;
+	bool guarded = false;
 
 	bool Prepare(ShimResource *resource, D3D12_RESOURCE_STATES state, bool overwrite);
 	bool TransitionResource(ShimResource *resource, UINT subresource, D3D12_RESOURCE_STATES state);
@@ -416,23 +443,22 @@ public:
 	bool ReuseDepthCopy(const ShimTexture2D *source, const ShimResource *destination) const;
 	bool Transition(ShimResource *resource, D3D12_RESOURCE_STATES state, bool overwrite = false);
 	bool TransitionView(const ShimView *view, D3D12_RESOURCE_STATES state);
+	void GuardWrites();
 	void CommitWrites();
 };
 // As Dx12ShimBufferAddress, for a game list. size is how much can be read
 // from the address, which for a buffer without a resource is its size rounded
 // up to what a constant buffer view takes.
 UINT64 Dx12ShimGameBufferAddress(ID3D11Buffer *buffer, Dx12GraphicsCommandList *list, UINT *size);
+UINT64 Dx12ShimZeroConstantBufferAddress();
 // The same for a view of elements of stride bytes, which needs the resource
 // and has to start at a whole number of them: size bytes of the buffer's
 // contents are at offset in *resource.
 bool Dx12ShimGameBufferView(ID3D11Buffer *buffer, Dx12GraphicsCommandList *list, UINT stride, ID3D12Resource **resource,
 		UINT64 *offset, UINT *size);
 
-// Whether the resource is a constant buffer of the game. There is one object
-// for all of those of a stage, register and size, which stands for the one the
-// draw in the scope has there (DrawPath): a reference to it kept for another
-// draw is to that draw's buffer by then.
-bool Dx12ShimIsGameConstants(ID3D11Resource *resource);
+enum class ShimGameConstants { None, Upload, DescriptorOnly };
+ShimGameConstants Dx12ShimGameConstants(ID3D11Resource *resource);
 
 // Once per present, with the lock held
 void Dx12ShimFramePresented();

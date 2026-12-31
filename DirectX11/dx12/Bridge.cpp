@@ -1,5 +1,6 @@
 #include "../vk/shim/VkShimBridge.h"
 #include "Bridge.h"
+#include "../desktop/RenderDiagnostics.h"
 
 #include <algorithm>
 #include <array>
@@ -223,8 +224,99 @@ static void end_game_uses(const std::vector<IUnknown*> *pins, UINT GameUses::*ki
 		end_game_use(object, kind);
 }
 
+bool Dx12DeferredWrites::Contains(ID3D12Resource *resource) const
+{
+	return std::ranges::contains(renames, resource, &Rename::after);
+}
+
+// Pins hold both backings until reset. A later independent overwrite takes
+// precedence, even if the old command list is replayed.
+void Dx12DeferredWrites::SelectBackings(bool execute)
+{
+	if (published)
+		return;
+	for (auto &change : renames) {
+		auto *resource = ShimResourceOf(change.owner.Get());
+		auto *from = execute ? change.before : change.after;
+		auto *to = execute ? change.after : change.before;
+		if (resource->resource != from || resource->version != change.version)
+			continue;
+		auto &spares = resource->spares;
+		auto spare = std::ranges::find(spares, to, &ShimResource::Spare::resource);
+		if (spare != spares.end()) {
+			*spare = {from, GetTickCount64()};
+		} else {
+			to->AddRef();
+			from->Release();
+		}
+		resource->resource = to;
+		resource->game_write_frame = execute ? UINT64(G->frame_no.load()) + 1 : change.prior_frame;
+		change.version = ++resource->version;
+		for (auto *view : resource->views)
+			ShimRecreateView(view);
+	}
+	published = execute;
+}
+
+// The WARP harness exercises the queue Wait failure path through the Release PDB.
+__declspec(noinline) void Dx12DeferredWrites::Submit(ID3D12CommandQueue *queue)
+{
+	Dx12ShimLock();
+	bool execute = true;
+	for (const auto &dependency : dependencies) {
+		auto *source = dependency.fence.Get();
+		const auto completed = source->GetCompletedValue();
+		if (completed == UINT64_MAX) {
+			DesktopDiagnostics::Record(G->frame_no, {"queue", "device_removed", list, nullptr, queue, source, dependency.value, completed});
+			execute = false;
+			break;
+		}
+		if (completed >= dependency.value) {
+			DesktopDiagnostics::Record(G->frame_no, {"dependency", "completed", list, nullptr, queue, source, dependency.value, completed}, true);
+			continue;
+		}
+		auto writer = std::ranges::find(foreign_queues, source, &ForeignQueue::fence);
+		if (writer == foreign_queues.end() || (*writer)->gone || (*writer)->unordered) {
+			const char *reason = writer == foreign_queues.end() ? "writer_unknown" : (*writer)->gone ? "writer_gone" : "writer_unordered";
+			DesktopDiagnostics::Record(G->frame_no, {"queue", reason, list, writer == foreign_queues.end() ? nullptr : (*writer)->queue,
+				queue, source, dependency.value, completed});
+			execute = false;
+			break;
+		}
+		auto *producer = (*writer)->queue;
+		if (producer == queue) {
+			DesktopDiagnostics::Record(G->frame_no, {"dependency", "same_queue", list, producer, queue, source, dependency.value, completed}, true);
+			continue;
+		}
+		if (!Dx12QueueCanWait(queue, source, dependency.value, Dx12WaitIntent::Submit)) {
+			execute = false;
+			break;
+		}
+		if (FAILED(Dx12QueueWait(queue, source, dependency.value, producer, list))) {
+			execute = false;
+			break;
+		}
+		DesktopDiagnostics::Record(G->frame_no, {"dependency", "wait_submitted", list, producer, queue, source, dependency.value, completed}, true);
+		Dx12GpuTimingWaited(queue, source, dependency.value, true);
+	}
+	DesktopDiagnostics::Record(G->frame_no, {execute ? "dependency" : "queue", execute ? "published" : "rolled_back", list, nullptr, queue}, execute);
+	*enabled = execute;
+	SelectBackings(execute);
+	Dx12ShimUnlock();
+}
+
+void Dx12GraphicsCommandList::DiscardWrites()
+{
+	if (!mDeferredWrites)
+		return;
+	Dx12ShimLock();
+	mDeferredWrites->SelectBackings(false);
+	mDeferredWrites.reset();
+	Dx12ShimUnlock();
+}
+
 static bool game_list_uses(IUnknown *object, const Dx12GraphicsCommandList *list = nullptr,
-	ID3D12CommandQueue *reader = nullptr)
+	ID3D12CommandQueue *reader = nullptr, std::vector<Dx12DeferredWrites::Dependency> *dependencies = nullptr)
 {
 	auto found = game_uses.find(object);
 	if (found == game_uses.end())
@@ -237,7 +329,7 @@ static bool game_list_uses(IUnknown *object, const Dx12GraphicsCommandList *list
 	for (ForeignQueue *foreign : foreign_queues) {
 		if (!foreign->uses.empty())
 			reclaim_foreign_pins(foreign);
-		if (!reader)
+		if (!reader && !dependencies)
 			continue;
 		if (std::find(foreign->unsignalled.begin(), foreign->unsignalled.end(), object) != foreign->unsignalled.end())
 			return true;
@@ -246,24 +338,29 @@ static bool game_list_uses(IUnknown *object, const Dx12GraphicsCommandList *list
 			continue;
 		// A wait can cover this resource but precede a later, unrelated submission.
 		const bool ordered = !foreign->gone && !foreign->unordered;
-		if (ordered && Dx12QueueAfter(reader, foreign->queue, uses.back().order))
+		if (reader && ordered && Dx12QueueAfter(reader, foreign->queue, uses.back().order))
 			continue;
 		auto last = std::find_if(uses.rbegin(), uses.rend(), [object](const auto &use) { return use.object == object; });
-		if (last != uses.rend() && (!ordered || last->order == uses.back().order ||
-		    !Dx12QueueAfter(reader, foreign->queue, last->order)))
+		if (last == uses.rend())
+			continue;
+		if (!ordered)
+			return true;
+		if (dependencies)
+			dependencies->push_back({foreign->fence, last->fence});
+		else if (last->order == uses.back().order || !Dx12QueueAfter(reader, foreign->queue, last->order))
 			return true;
 	}
-	if (reader)
+	if (reader || dependencies)
 		return false;
 	found = game_uses.find(object);
 	return found != game_uses.end() && found->second.foreign;
 }
 
 static bool pending_game_write(IUnknown *object, const Dx12GraphicsCommandList *list = nullptr,
-	ID3D12CommandQueue *reader = nullptr)
+	ID3D12CommandQueue *reader = nullptr, std::vector<Dx12DeferredWrites::Dependency> *dependencies = nullptr)
 {
 	auto found = game_uses.find(object);
-	return found != game_uses.end() && found->second.written && game_list_uses(object, list, reader);
+	return found != game_uses.end() && found->second.written && game_list_uses(object, list, reader, dependencies);
 }
 
 static CRITICAL_SECTION shim_lock;
@@ -692,6 +789,22 @@ static bool create_upload_buffer(UINT64 size, UploadPage *page, bool not_zeroed 
 	}
 	page->va = page->buffer->GetGPUVirtualAddress();
 	return true;
+}
+
+UINT64 Dx12ShimZeroConstantBufferAddress()
+{
+	// Root CBVs require a valid GPU address even when the D3D11 slot is unbound.
+	static Microsoft::WRL::ComPtr<ID3D12Resource> buffer;
+	if (!buffer) {
+		constexpr UINT size = D3D11_REQ_CONSTANT_BUFFER_ELEMENT_COUNT * 16;
+		UploadPage page;
+		if (!create_upload_buffer(size, &page))
+			return 0;
+		memset(page.cpu, 0, size);
+		page.buffer->Unmap(0, nullptr);
+		buffer.Attach(page.buffer);
+	}
+	return buffer->GetGPUVirtualAddress();
 }
 
 BYTE* Dx12ShimUpload(UINT64 size, UINT64 alignment, ID3D12Resource **buffer, UINT64 *offset, UINT64 *va)
@@ -1972,6 +2085,28 @@ static bool next_game_upload(UploadPage *page)
 	return create_upload_buffer(GAME_UPLOAD_BLOCK_SIZE, page);
 }
 
+static bool reserve_game_upload(UINT64 bytes, UINT64 &start)
+{
+	// Preserve constant-buffer alignment when predicates and buffer shadows share a page.
+	bytes = (bytes + 255) & ~UINT64(255);
+	if (!game_upload.buffer || game_upload.used + bytes > GAME_UPLOAD_BLOCK_SIZE) {
+		UploadPage page;
+		if (!next_game_upload(&page))
+			return false;
+		if (game_upload.buffer) {
+			if (game_upload_full.size() == GAME_UPLOAD_BLOCKS_KEPT) {
+				game_upload_full.front().buffer->Release();
+				game_upload_full.erase(game_upload_full.begin());
+			}
+			game_upload_full.push_back(game_upload);
+		}
+		game_upload = page;
+	}
+	start = game_upload.used;
+	game_upload.used += bytes;
+	return true;
+}
+
 bool Dx12ShimPin(Dx12GraphicsCommandList *list, IUnknown *object)
 {
 	if (ShimNative())
@@ -1998,14 +2133,17 @@ static HRESULT signal_shim_queue(UINT64 value)
 		Dx12QueueSignalled(shim.queue, fence, value);
 	}
 	Dx12QueueUnlock(shim.queue);
-	if (FAILED(hr))
+	if (FAILED(hr)) {
+		if (DesktopDiagnostics::active.load(std::memory_order_relaxed))
+			DesktopDiagnostics::Record(G->frame_no, {"queue", "signal_failed", nullptr, shim.queue, nullptr, fence, value, fence->GetCompletedValue()});
 		Dx12LogInfo("*** Shim queue could not signal fence %llu (0x%x)\n", value, hr);
+	}
 	return hr;
 }
 
 static void set_queue_unordered(ForeignQueue *foreign, bool unordered, const char *why = "");
 
-static bool submit_foreign_signal(ForeignQueue *foreign)
+static bool submit_foreign_signal(ForeignQueue *foreign, UINT64 *order)
 {
 	if (!foreign->fence) {
 		ID3D12Device *device;
@@ -2017,7 +2155,13 @@ static bool submit_foreign_signal(ForeignQueue *foreign)
 			return false;
 	}
 	UINT64 next = foreign->signalled + 1;
-	if (FAILED(foreign->queue->Signal(foreign->fence, next)))
+	Dx12QueueLock(foreign->queue);
+	*order = Dx12QueueExecutes(foreign->queue);
+	HRESULT hr = foreign->queue->Signal(foreign->fence, next);
+	if (SUCCEEDED(hr))
+		Dx12QueueSignalled(foreign->queue, foreign->fence, next);
+	Dx12QueueUnlock(foreign->queue);
+	if (FAILED(hr))
 		return false;
 	foreign->signalled = next;
 	return true;
@@ -2027,13 +2171,16 @@ static bool signal_foreign_queue(ForeignQueue *foreign)
 {
 	if (foreign->unsignalled.empty())
 		return true;
-	if (!submit_foreign_signal(foreign)) {
+	UINT64 order;
+	if (!submit_foreign_signal(foreign, &order)) {
+		if (DesktopDiagnostics::active.load(std::memory_order_relaxed))
+			DesktopDiagnostics::Record(G->frame_no, {"queue", "foreign_signal_failed", nullptr, foreign->queue, nullptr,
+				foreign->fence, foreign->signalled + 1, foreign->fence ? foreign->fence->GetCompletedValue() : 0});
 		// Only the original queue can signal completion of those executions.
 		foreign->retry_queue = foreign->queue;
 		foreign->retry_signal_after = GetTickCount64() + FOREIGN_SIGNAL_RETRY_MS;
 		return false;
 	}
-	const UINT64 order = Dx12QueueExecutes(foreign->queue);
 	for (IUnknown *object : foreign->unsignalled) {
 		foreign->uses.push_back({object, foreign->signalled, order});
 		foreign->retired.push_back({object, foreign->signalled});
@@ -2140,10 +2287,11 @@ void Dx12ShimQueueWaits(ID3D12CommandQueue *queue, UINT64 needed, bool uses_mods
 			// yet to be handed, and would then never get to it
 			if (last_shim_signal < needed)
 				signal_shim_queue(fence_signalled);
-			if (!Dx12QueueCanWait(queue, fence, needed, foreign->unordered ? NULL : why, sizeof(why))) {
+			if (!Dx12QueueCanWait(queue, fence, needed, uses_mods ? Dx12WaitIntent::Submit : Dx12WaitIntent::Probe,
+					foreign->unordered ? NULL : why, sizeof(why))) {
 				ordered = false;
 			} else if (uses_mods) {
-				HRESULT hr = Dx12QueueWait(queue, fence, needed);
+				HRESULT hr = Dx12QueueWait(queue, fence, needed, shim.queue);
 				if (SUCCEEDED(hr)) {
 					Dx12GpuTimingWaited(queue, fence, needed, true);
 					foreign->waited = needed;
@@ -3056,6 +3204,11 @@ bool Dx12ShimUseOnGameList(ShimResource *resource, Dx12GraphicsCommandList *list
 	if (ShimNative() || !resource->resource || resource->foreign || pending_game_write(resource->resource, list, shim.queue)
 	    || !prepare_transition(resource, false, false, nullptr, true))
 		return false;
+	if (auto &batch = list->mDeferredWrites; batch && batch->Contains(resource->resource)) {
+		if (list->mBundle || list->mInRenderPass || list->mRays.predicated)
+			return false;
+		++batch->guarded_reads;
+	}
 	Dx12ShimSetState(resource, D3D12_RESOURCE_STATE_COMMON);
 	pin_game_read(list, resource->resource);
 	return true;
@@ -3127,8 +3280,21 @@ ID3D12Resource *Dx12GameListResources::TransitionGameTexture(ID3D11Resource *tex
 	return native;
 }
 
+void Dx12GameListResources::GuardWrites()
+{
+	auto &batch = *list->mDeferredWrites;
+	if (!batch.bound) {
+		list->mOrig->SetPredication(batch.predicate, batch.offset, D3D12_PREDICATION_OP_EQUAL_ZERO);
+		guarded = batch.bound = true;
+	}
+}
+
 Dx12GameListResources::~Dx12GameListResources()
 {
+	if (guarded) {
+		list->mOrig->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+		list->mDeferredWrites->bound = false;
+	}
 	if (!restores.empty())
 		list->mOrig->ResourceBarrier((UINT)restores.size(), restores.data());
 	for (const auto &access : accesses) {
@@ -3143,37 +3309,96 @@ Dx12GameListResources::~Dx12GameListResources()
 
 bool Dx12GameListResources::Prepare(ShimResource *resource, D3D12_RESOURCE_STATES state, bool overwrite)
 {
+	const auto fail = [this](const char *reason) {
+		DesktopDiagnostics::Record(G->frame_no, {"prepare", reason, list});
+		return false;
+	};
 	const bool write = !read_only(state);
 	if (std::find(writes.begin(), writes.end(), resource) != writes.end()) {
 		if (!write)
 			list->mShimReads.insert(resource->resource);
 		return true;
 	}
+	auto &batch = list->mDeferredWrites;
+	const bool can_guard = !list->mBundle && !list->mInRenderPass && !list->mRays.predicated;
+	if (batch && batch->Contains(resource->resource)) {
+		if (!can_guard)
+			return fail("guard_unavailable");
+		GuardWrites();
+	}
 	if (!write)
-		return Dx12ShimUseOnGameList(resource, list);
-	if (resource->foreign || (!overwrite && (pending_game_write(resource->resource, list)
-	    || !ShimUploadShadow(resource, 0, UINT64_MAX)))
-	    || !prepare_transition(resource, false, false, nullptr, true))
-		return false;
+		return Dx12ShimUseOnGameList(resource, list) || fail("read_unavailable");
+	std::vector<Dx12DeferredWrites::Dependency> dependencies;
+	if (resource->foreign)
+		return fail("foreign_write");
+	if (!overwrite) {
+		if (pending_game_write(resource->resource, list, nullptr, can_guard && is_buffer(resource) ? &dependencies : nullptr))
+			return fail("pending_write");
+		if (!ShimUploadShadow(resource, 0, UINT64_MAX))
+			return fail("shadow_upload");
+	}
+	if (!prepare_transition(resource, false, false, nullptr, true))
+		return fail("transition");
 
 	ID3D12Resource *old = resource->resource;
 	if (std::any_of(accesses.begin(), accesses.end(), [&](const auto &access) { return access.resource == old; }))
-		return false;
+		return fail("conflicting_access");
 
 	// Promoted texture reads allow a preserving copy. Depth reads instead
 	// transition back to COMMON on this list and cannot rely on promotion
 	// for a preserving copy across lists.
 	const bool depth = resource->desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
 	if ((!depth && list->mShimReads.contains(old)) || game_list_uses(old, list)) {
-		if ((depth && !overwrite) || !ShimRenameResource(resource, false))
-			return false;
+		UINT64 offset = 0;
+		if (!dependencies.empty() && !batch && !reserve_game_upload(sizeof(UINT64), offset))
+			return fail("predicate_upload");
+		if (depth && !overwrite)
+			return fail("depth_preserve");
+		if (!ShimRenameResource(resource, false))
+			return fail("rename");
+		if (!dependencies.empty()) {
+			if (!batch) {
+				batch = std::make_unique<Dx12DeferredWrites>();
+				batch->list = list;
+				batch->predicate = game_upload.buffer;
+				batch->offset = offset;
+				batch->enabled = reinterpret_cast<UINT64*>(game_upload.cpu + offset);
+				Dx12ShimPin(list, batch->predicate);
+			}
+			for (auto &dependency : dependencies) {
+				auto found = std::ranges::find_if(batch->dependencies, [&](const auto &d) {
+					return d.fence.Get() == dependency.fence.Get();
+				});
+				if (found == batch->dependencies.end())
+					batch->dependencies.push_back(std::move(dependency));
+				else
+					found->value = max(found->value, dependency.value);
+			}
+			GuardWrites();
+		}
+		if (batch && batch->bound) {
+			auto prior = std::ranges::find(batch->renames, old, &Dx12DeferredWrites::Rename::after);
+			if (prior == batch->renames.end()) {
+				batch->renames.push_back({resource->owner, old, resource->resource,
+					resource->game_write_frame, resource->version});
+				if (overwrite)
+					Dx12ShimPin(list, old);
+			} else {
+				prior->after = resource->resource;
+			}
+		}
 		if (!overwrite) {
 			pin_game_read(list, old);
-			list->mOrig->CopyResource(resource->resource, old);
 			D3D12_RESOURCE_BARRIER barrier = {};
-			barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
 			barrier.Transition = { resource->resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
 				D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON };
+			if (batch && batch->bound) {
+				// A predicated copy may not perform implicit promotion.
+				std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+				list->mOrig->ResourceBarrier(1, &barrier);
+				std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+			}
+			list->mOrig->CopyResource(resource->resource, old);
 			list->mOrig->ResourceBarrier(1, &barrier);
 		}
 	}
@@ -3269,6 +3494,11 @@ void Dx12GameListResources::CommitWrites()
 		game_uses[resource->resource].written = true;
 		resource->version++;
 		resource->game_write_frame = frame;
+		if (auto &batch = list->mDeferredWrites; batch && batch->bound) {
+			auto change = std::ranges::find(batch->renames, resource->resource, &Dx12DeferredWrites::Rename::after);
+			if (change != batch->renames.end())
+				change->version = resource->version;
+		}
 	}
 }
 
@@ -3286,22 +3516,10 @@ static bool upload_for_game_lists(ShimResource *resource, UINT64 bytes, bool alo
 			return false;
 		start = 0;
 	} else {
-		if (!game_upload.buffer || game_upload.used + bytes > GAME_UPLOAD_BLOCK_SIZE) {
-			if (!next_game_upload(&page))
-				return false;
-			if (game_upload.buffer) {
-				if (game_upload_full.size() == GAME_UPLOAD_BLOCKS_KEPT) {
-					game_upload_full.front().buffer->Release();
-					game_upload_full.erase(game_upload_full.begin());
-				}
-				game_upload_full.push_back(game_upload);
-			}
-			game_upload = page;
-		}
+		if (!reserve_game_upload(bytes, start))
+			return false;
 		page = game_upload;
 		page.buffer->AddRef();
-		start = game_upload.used;
-		game_upload.used += bytes;
 	}
 
 	cpu = page.cpu + start;
@@ -3547,7 +3765,7 @@ static HRESULT wait_for_value(UINT64 value, DWORD unreachable_ms, const wchar_t 
 	if (completed >= value)
 		return S_OK;
 
-	bool reachable = Dx12QueueCanWait(NULL, fence, value);
+	bool reachable = Dx12QueueCanWait(NULL, fence, value, Dx12WaitIntent::Probe);
 	Profiling::Spike::Scope spike(Profiling::Spike::DX12_GPU_WAIT, what);
 	Dx12PerfScope perf(DX12_PERF_GPU_WAIT);
 	Dx12ShimDoing doing(residency_wait_fence == value
@@ -3573,12 +3791,12 @@ static HRESULT wait_for_value(UINT64 value, DWORD unreachable_ms, const wchar_t 
 			if (now >= deadline)
 				break;
 			remaining = (DWORD)(deadline - now);
-			if (result == WAIT_TIMEOUT && !reachable && !(reachable = Dx12QueueCanWait(NULL, fence, value))
+			if (result == WAIT_TIMEOUT && !reachable && !(reachable = Dx12QueueCanWait(NULL, fence, value, Dx12WaitIntent::Probe))
 			    && shim_lock_waiters && (stuck += slice) >= unreachable_ms) {
 				given_up++;
 				early = true;
 				if (GetTickCount64() - last_logged >= 10000) {
-					Dx12QueueCanWait(NULL, fence, value, why, sizeof(why));
+					Dx12QueueCanWait(NULL, fence, value, Dx12WaitIntent::Probe, why, sizeof(why));
 					Dx12LogInfo("*** Gave up waiting %u times for the shim queue with threads waiting for its lock, "
 						"which it may be behind: %s\n", given_up, why);
 					Dx12EventNote("*** Gave up waiting for the GPU %u times, each after %lu ms with the lock of the D3D12 shim "
@@ -3595,6 +3813,8 @@ static HRESULT wait_for_value(UINT64 value, DWORD unreachable_ms, const wchar_t 
 		return DXGI_ERROR_DEVICE_REMOVED;
 	if (completed >= value)
 		return S_OK;
+	DesktopDiagnostics::Record(G->frame_no, {"queue", SUCCEEDED(hr) ? "cpu_wait_timeout" : "cpu_wait_failed",
+		nullptr, shim.queue, nullptr, fence, value, completed});
 	if (SUCCEEDED(hr))
 		hr = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
 	if (!early) {
@@ -3949,9 +4169,9 @@ bool Dx12ShimSetQueue(ID3D12CommandQueue *queue)
 	if (completed < fence_signalled) {
 		if (last_shim_signal < fence_signalled && FAILED(signal_shim_queue(fence_signalled)))
 			return false;
-		if (!Dx12QueueCanWait(queue, fence, fence_signalled))
+		if (!Dx12QueueCanWait(queue, fence, fence_signalled, Dx12WaitIntent::Submit))
 			return false;
-		if (FAILED(Dx12QueueWait(queue, fence, fence_signalled)))
+		if (FAILED(Dx12QueueWait(queue, fence, fence_signalled, shim.queue)))
 			return false;
 		Dx12GpuTimingWaited(queue, fence, fence_signalled, true);
 	}

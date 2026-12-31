@@ -37,6 +37,7 @@
     <ClCompile Include="..\util.cpp" />
     <ClCompile Include="WindowInput.cpp" />
     <ClCompile Include="cursor.cpp" />
+    <ClCompile Include="ModAudio.cpp" />
     <ClCompile Include="VideoTexture.cpp" />
     <ClCompile Include="D3D11Wrapper.cpp" />
     <ClCompile Include="TextureFingerprint.cpp" />
@@ -73,6 +74,7 @@
     <ClCompile Include="desktop\Commands.cpp" />
     <ClCompile Include="desktop\DesktopOverlay.cpp" />
     <ClCompile Include="desktop\Protocol.cpp" />
+    <ClCompile Include="desktop\RenderDiagnostics.cpp" />
     <ClCompile Include="dx12\Dx12Hooks.cpp" />
     <ClCompile Include="dx12\Dx12CommandList.cpp" />
     <ClCompile Include="dx12\Dx12CommandQueue.cpp" />
@@ -160,6 +162,25 @@
     <ClCompile Include="dx12\MergeCheck.cpp" />
     <ClCompile Include="dx12\DrawPath.cpp" />
     <ClCompile Include="dx12\SkinMeshTracker.cpp" />
+    <ClCompile Include="lod\Runtime.cpp">
+      <ObjectFileName>$(IntDir)LodRuntime.obj</ObjectFileName>
+    </ClCompile>
+    <ClCompile Include="lod\MappingStore.cpp" />
+    <ClCompile Include="mesh\ReferenceStore.cpp">
+      <ObjectFileName>$(IntDir)MeshReferenceStore.obj</ObjectFileName>
+    </ClCompile>
+    <ClCompile Include="mesh\Runtime.cpp">
+      <ObjectFileName>$(IntDir)MeshRuntime.obj</ObjectFileName>
+    </ClCompile>
+    <ClCompile Include="mesh\Program.cpp">
+      <ObjectFileName>$(IntDir)MeshProgram.obj</ObjectFileName>
+    </ClCompile>
+    <ClCompile Include="mesh\Features.cpp">
+      <ObjectFileName>$(IntDir)MeshFeatures.obj</ObjectFileName>
+    </ClCompile>
+    <ClCompile Include="lod\Geometry.cpp">
+      <ObjectFileName>$(IntDir)LodGeometry.obj</ObjectFileName>
+    </ClCompile>
     <ClCompile Include="dx12\Dxc.cpp" />
     <ClCompile Include="dx12\HlslSignature.cpp" />
     <ClCompile Include="dx12\DxilPatch.cpp" />
@@ -229,6 +250,8 @@
     <ClCompile Include="ShaderPatch.cpp" />
     <ClCompile Include="ShaderRegex.cpp" />
     <ClCompile Include="ShaderRecords.cpp" />
+    <ClCompile Include="desktop\ShaderAnalysis.cpp" />
+    <ClInclude Include="desktop\ShaderAnalysis.h" />
     <ClInclude Include="ShaderRecords.h" />
   </ItemGroup>
   <ItemGroup>
@@ -247,6 +270,8 @@
     <ClInclude Include="WindowInput.h" />
     <ClInclude Include="MouseCapture.h" />
     <ClInclude Include="cursor.h" />
+    <ClInclude Include="MediaFoundation.h" />
+    <ClInclude Include="ModAudio.h" />
     <ClInclude Include="VideoTexture.h" />
     <ClInclude Include="D3D11Wrapper.h" />
     <ClInclude Include="DHash64Gpu.h" />
@@ -277,6 +302,7 @@
     <ClInclude Include="desktop\Profile.h" />
     <ClInclude Include="desktop\DesktopOverlay.h" />
     <ClInclude Include="desktop\Protocol.h" />
+    <ClInclude Include="desktop\RenderDiagnostics.h" />
     <ClInclude Include="dx12\Dx12Hooks.h" />
     <ClInclude Include="dx12\Dx12CommandList.h" />
     <ClInclude Include="dx12\Dx12CommandQueue.h" />
@@ -288,6 +314,19 @@
     <ClInclude Include="dx12\MergeCheck.h" />
     <ClInclude Include="dx12\DrawPath.h" />
     <ClInclude Include="dx12\SkinMeshTracker.h" />
+    <ClInclude Include="lod\Program.h" />
+    <ClInclude Include="lod\Observation.h" />
+    <ClInclude Include="lod\Discovery.h" />
+    <ClInclude Include="lod\MappingStore.h" />
+    <ClInclude Include="lod\Geometry.h" />
+    <ClInclude Include="mesh\Features.h" />
+    <ClInclude Include="mesh\BufferIndex.h" />
+    <ClInclude Include="mesh\Weights.h" />
+    <ClInclude Include="mesh\ReferenceStore.h" />
+    <ClInclude Include="mesh\Runtime.h" />
+    <ClInclude Include="mesh\Capture.h" />
+    <ClInclude Include="mesh\Declaration.h" />
+    <ClInclude Include="mesh\Program.h" />
     <ClInclude Include="dx12\Dxc.h" />
     <ClInclude Include="dx12\HlslSignature.h" />
     <ClInclude Include="dx12\DxilPatch.h" />
@@ -445,7 +484,7 @@
       <PrecompiledHeader>NotUsing</PrecompiledHeader>
       <WarningLevel>Level3</WarningLevel>
       <Optimization>Disabled</Optimization>
-      <PreprocessorDefinitions>CRC32C_STATIC=1;PCRE2_STATIC;PCRE2_CODE_UNIT_WIDTH=8;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES=1;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES_COUNT=1;_WINDOWS;_USRDLL;MIGOTO_DX=11;_DEBUG_LAYER=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>CRC32C_STATIC=1;PCRE2_STATIC;PCRE2_CODE_UNIT_WIDTH=8;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES=1;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES_COUNT=1;_WINDOWS;_USRDLL;_DEBUG_LAYER=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
       <ExceptionHandling>Async</ExceptionHandling>
       <RuntimeLibrary>MultiThreadedDebug</RuntimeLibrary>
@@ -496,7 +535,7 @@
       <Optimization>MaxSpeed</Optimization>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
-      <PreprocessorDefinitions>CRC32C_STATIC=1;PCRE2_STATIC;PCRE2_CODE_UNIT_WIDTH=8;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES=1;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES_COUNT=1;_WINDOWS;_USRDLL;MIGOTO_DX=11;NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>CRC32C_STATIC=1;PCRE2_STATIC;PCRE2_CODE_UNIT_WIDTH=8;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES=1;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES_COUNT=1;_WINDOWS;_USRDLL;NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ExceptionHandling>Async</ExceptionHandling>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <AdditionalIncludeDirectories>
@@ -547,7 +586,7 @@
       <Optimization>MaxSpeed</Optimization>
       <FunctionLevelLinking>true</FunctionLevelLinking>
       <IntrinsicFunctions>true</IntrinsicFunctions>
-      <PreprocessorDefinitions>CRC32C_STATIC=1;PCRE2_STATIC;PCRE2_CODE_UNIT_WIDTH=8;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES=1;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES_COUNT=1;_WINDOWS;_USRDLL;MIGOTO_DX=11;NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <PreprocessorDefinitions>CRC32C_STATIC=1;PCRE2_STATIC;PCRE2_CODE_UNIT_WIDTH=8;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES=1;_CRT_SECURE_CPP_OVERLOAD_STANDARD_NAMES_COUNT=1;_WINDOWS;_USRDLL;NDEBUG;%(PreprocessorDefinitions)</PreprocessorDefinitions>
       <ExceptionHandling>Async</ExceptionHandling>
       <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
       <AdditionalIncludeDirectories>
@@ -589,6 +628,11 @@
       <Command>xcopy /Y /R /S "$(SolutionDir)Dependencies\*.*" "$(TargetDir)"</Command>
       <Message>Copy all Dependencies to target directory.</Message>
     </PostBuildEvent>
+  </ItemDefinitionGroup>
+  <ItemDefinitionGroup>
+    <Link>
+      <DelayLoadDLLs>XAudio2_9.dll;%(DelayLoadDLLs)</DelayLoadDLLs>
+    </Link>
   </ItemDefinitionGroup>
   <Import Project="..\tools\msbuild\Cxx23.props" />
   <Import Project="..\tools\msbuild\SafetyHook.targets" />

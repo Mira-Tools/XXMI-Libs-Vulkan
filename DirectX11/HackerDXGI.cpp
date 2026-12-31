@@ -61,6 +61,7 @@
 #include "ShaderStats.h"
 
 #include "HackerDXGI.h"
+#include "ModAudio.h"
 #include "HookedDXGI.h"
 
 #include "log.h"
@@ -339,6 +340,7 @@ void HackerSwapChain::RunFrameActions()
 		CurrentTransition.UpdatePresets(mHackerDevice);
 		CurrentTransition.UpdateTransitions(mHackerDevice);
 		newEvent |= WebUI::Frame(mHackerDevice, mPresentWindow);
+		ModAudio::Frame(mHackerDevice);
 
 		// The input handler only queues the reload because it replaces the key bindings.
 		if (G->gReloadConfigPending)
@@ -521,9 +523,6 @@ STDMETHODIMP_(ULONG) HackerSwapChain::Release(THIS)
 
 		if (mOverlay)
 			delete mOverlay;
-
-		if (last_fullscreen_swap_chain == mOrigSwapChain1)
-			last_fullscreen_swap_chain = NULL;
 
 		LogInfo("  counter=%d, this=%p, deleting self.\n", ulRef, this);
 
@@ -744,14 +743,6 @@ STDMETHODIMP HackerSwapChain::SetFullscreenState(THIS_
 		Fullscreen = true;
 		LogInfo("->Fullscreen forced = %d\n", Fullscreen);
 	}
-
-	//if (pTarget)	
-	//	hr = mOrigSwapChain1->SetFullscreenState(Fullscreen, pTarget->m_pOutput);
-	//else
-	//	hr = mOrigSwapChain1->SetFullscreenState(Fullscreen, 0);
-
-	if (Fullscreen)
-		last_fullscreen_swap_chain = mOrigSwapChain1;
 
 	HRESULT hr = mOrigSwapChain1->SetFullscreenState(Fullscreen, pTarget);
 	LogInfo("  returns %x\n", hr);
@@ -1341,11 +1332,6 @@ STDMETHODIMP HackerUpscalingSwapChain::ResizeBuffers(THIS_
 
 	if (mFakeBackBuffer) // UPSCALE_MODE 0
 	{
-		// TODO: need to consider the new code (G->gForceStereo == 2)
-		// would my stuff work this way? i guess yes. What is with the games that are not calling resize buffer
-		// just try to recreate texture with new game resolution
-		// should be possible without any issues (texture just like the swap chain should not be used at this time point)
-
 		D3D11_TEXTURE2D_DESC fd;
 		mFakeBackBuffer->GetDesc(&fd);
 

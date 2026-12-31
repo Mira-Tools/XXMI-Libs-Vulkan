@@ -9,6 +9,8 @@
 #include <INITGUID.h>
 
 #include "DrawCallInfo.h"
+#include "mesh/Runtime.h"
+#include "lod/Observation.h"
 
 #include "CommandList.h"
 
@@ -25,6 +27,8 @@ DEFINE_GUID(IID_HackerContext,
 
 // Self forward reference for the factory interface.
 class HackerContext;
+DEFINE_GUID(IID_LodStreamStride,
+0xe1e1541f, 0xb137, 0x42bf, 0xab, 0xac, 0xe7, 0x65, 0x0e, 0xc6, 0x05, 0xad);
 
 HackerContext* HackerContextFactory(ID3D11Device1 *pDevice1, ID3D11DeviceContext1 *pContext1);
 
@@ -55,6 +59,17 @@ struct DrawContext
 	ID3D11VertexShader *oldVertexShader;
 	CommandList *post_commands[5];
 	DrawCallInfo call_info;
+	std::optional<LodObservation> lod;
+	std::shared_ptr<const struct LodDirect> lod_plan;
+	const struct LodMesh *lod_mesh = nullptr;
+	bool pending_skin = false;
+	bool lod_parts_run = false;
+	Microsoft::WRL::ComPtr<ID3D11Buffer> original_blend;
+	struct SavedStream {
+		Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
+		UINT slot, stride, offset;
+	};
+	std::optional<std::array<SavedStream, 3>> original_streams;
 
 	DrawContext(DrawCall type,
 			UINT VertexCount, UINT IndexCount, UINT InstanceCount,
@@ -194,6 +209,8 @@ private:
 	std::vector<NoOverwriteMapping> mNoOverwriteMaps;
 	bool FinishNoOverwrite(ID3D11Resource *resource);
 	bool mImmediateContext;
+	LodBatch mDeferredLod;
+	Mesh::Batch mDeferredMesh;
 	std::vector<DeferredTextureWrite> mDeferredTextureWrites;
 	void ApplyTextureWrites(std::span<const DeferredTextureWrite> writes);
 	template<typename Action>
@@ -223,6 +240,8 @@ private:
 	std::unordered_map<ID3D11Resource*, DeferredBufferData> mDeferredBufferData;
 	bool mUntrackedDeferredWrites = false;
 	void InvalidateBufferWrite(ID3D11Resource *resource);
+	void InvalidateLodBuffer(ID3D11Resource *resource);
+	void InvalidateLodUavs(UINT count, ID3D11UnorderedAccessView *const *views);
 	void UpdateBufferCache(ID3D11Resource *dst, const D3D11_BOX *box, const void *src, UINT flags);
 	void CopyBufferCache(ID3D11Resource *src, ID3D11Resource *dst, UINT offset, const D3D11_BOX *box, UINT flags);
 	ID3D11Resource *mLastNoOverwriteResource = nullptr;
@@ -315,6 +334,62 @@ private:
 	static const unsigned MAX_CHECK_TEXTURE_OVERRIDE_RESULTS = 32;
 	CheckTextureOverrideResult mCheckTextureOverrideResults[MAX_CHECK_TEXTURE_OVERRIDE_RESULTS];
 	unsigned mCheckTextureOverrideResultCount;
+	struct BufferMatch {
+		ID3D11Resource *resource;
+		UINT offset, stride;
+		DXGI_FORMAT format;
+		Mesh::BufferDecision decision;
+	};
+	BufferMatch mBufferMatches[33];
+	uint64_t mBufferMatchMask = 0;
+	DrawContext *mLodDraw = nullptr;
+	struct SkinOutput {
+		Microsoft::WRL::ComPtr<ID3D11Buffer> original, replacement;
+		const struct LodMeshMatch *match = nullptr;
+		uint32_t frame, position, uv, blend, count;
+		LodIndex primary{};
+		bool bound;
+	};
+	std::unordered_map<ID3D11Buffer *, SkinOutput> lod_outputs;
+	struct SkinReadback {
+		Microsoft::WRL::ComPtr<ID3D11Buffer> buffer;
+		uint32_t index_hash, index_bytes;
+		uint32_t position, blend, count, stride, uv_stride;
+		bool separate_uv;
+	};
+	SkinReadback lod_readback{};
+	void FinishLodReadback();
+	void ReadLodIndices(ID3D11Buffer *buffer, uint32_t hash, uint32_t bytes);
+	uint64_t lod_generation = 0;
+	uint32_t lod_output_bytes = 0;
+	uint32_t lod_frame = 0;
+	ID3D11Buffer *lod_target = nullptr;
+	bool mesh_so_start = false;
+	struct MeshPose {
+		uint64_t serial, generation;
+		uint32_t frame, epoch;
+		Mesh::Format format;
+		Mesh::View position;
+		uint64_t uv, blend;
+	};
+	std::array<MeshPose, 64> mesh_poses{};
+	void RecordMeshPose(UINT count);
+	void ObserveMesh(DrawCallInfo &call, const Mesh::Program &program);
+	void PrepareMeshStreams(DrawContext &draw);
+	void SkinLod(UINT count);
+	const LodMesh *FindLodSkin(const DrawCallInfo &call);
+	bool BindLodSkin(const LodMesh &mesh);
+	void RestoreLodBindings();
+	std::array<CheckTextureOverrideCommand *, 3> lod_checks;
+	std::vector<std::pair<CheckTextureOverrideCommand *, UINT>> lod_posts;
+	bool PrepareLodMesh(const LodMesh &mesh);
+	bool PrepareLodBuffers(const LodMesh &mesh, ID3D11Buffer **buffers = nullptr);
+	struct {
+		ID3D11Buffer *streams[3], *index;
+		UINT strides[3], offsets[3], index_offset;
+		DXGI_FORMAT format;
+		bool previous_skin, split_blend;
+	} mLodBindings;
 	// Where the search for a result starts: a command list asks for them
 	// in the order it noted them, so that is the one after the last found:
 	mutable unsigned mCheckTextureOverrideResultHint;
@@ -541,6 +616,17 @@ public:
 	{
 		return call_info && call_info == mCheckTextureOverrideResultsDraw;
 	}
+	const LodDirect *LodBlend(const DrawCallInfo *call_info) const
+	{
+		return mLodDraw && &mLodDraw->call_info == call_info ? mLodDraw->lod_plan.get() : nullptr;
+	}
+	bool PrepareLodBlend();
+	void CheckLodSkin(const DrawCallInfo *call, UINT slot);
+	bool RunLodMeshCheck(CheckTextureOverrideCommand &check, CommandListState *state, ResourceCopyTarget &target);
+	const LodMesh *ReplacementMesh(const DrawCallInfo *call) const
+	{
+		return mLodDraw && &mLodDraw->call_info == call ? mLodDraw->lod_mesh : nullptr;
+	}
 	// The output views bound while the command lists of the draw call in
 	// progress run, as the output filters (o0, od) first read them. Held
 	// without references, as they stay bound until something binds others:
@@ -589,6 +675,26 @@ public:
 		return skipped;
 	}
 	unsigned CheckTextureOverrideResultCount() const { return mCheckTextureOverrideResultCount; }
+	// A nested command can flush the general slot cache even when the
+	// original input survives. Recheck that binding before pairing its post.
+	void NoteBufferMatch(UINT slot, const DrawCallInfo *call, const ResourceCopyInfo &binding, Mesh::BufferDecision decision)
+	{
+		if (!InDrawCommandLists(call))
+			return;
+		const auto index = slot == UINT_MAX ? 32u : slot;
+		mBufferMatches[index] = {binding.resource, binding.offset, binding.stride, binding.format, decision};
+		mBufferMatchMask |= 1ull << index;
+	}
+	const Mesh::BufferDecision *PostBufferMatch(UINT slot, const DrawCallInfo *call, const ResourceCopyInfo &binding) const
+	{
+		const auto index = slot == UINT_MAX ? 32u : slot;
+		if (!(mBufferMatchMask & (1ull << index)) || !InDrawCommandLists(call))
+			return nullptr;
+		const auto &pre = mBufferMatches[index];
+		return pre.resource == binding.resource && pre.offset == binding.offset &&
+			(slot == UINT_MAX ? pre.format == binding.format : pre.stride == binding.stride) ? &pre.decision : nullptr;
+	}
+	bool HasBufferMatches() const { return mBufferMatchMask != 0; }
 	void ForgetCheckTextureOverrideResults() { mCheckTextureOverrideResultCount = 0; };
 	// As above, for a command known to have bound to these slots only, see
 	// CommandListCommand::binds_known_slots:
@@ -715,6 +821,8 @@ public:
 	void InvalidateViewWrite(ID3D11View *view, bool discard = false);
 	void ApplyCommandListWrites(ID3D11CommandList *list);
 	bool IsImmediateContext() const { return mImmediateContext; }
+	bool MeshPosition(const ResourceHandleInfo &info, const Mesh::Input &input) const;
+	Mesh::BufferDecision ObserveBuffer(Mesh::BufferCheck &check, UINT slot, const ResourceCopyInfo &binding);
 	void ForgetGameBindings(ResourceCopyTargetType type, wchar_t shader_type, unsigned first, unsigned count);
 	InitialTexturesSnapshot& GetInitialTexturesSnapshot() { return mInitialTexturesSnapshot; }
 

@@ -2,6 +2,8 @@
 #include "GpuFault.h"
 #include "Analysis.h"
 #include "Profile.h"
+#include "RenderDiagnostics.h"
+#include "ShaderAnalysis.h"
 
 #include <windows.h>
 #include <sddl.h>
@@ -59,6 +61,7 @@ struct Inbound {
 	Hunt hunt;
 	Analyse analyse;
 	Profile profile;
+	RenderDiagnostics diagnostics;
 	ULONGLONG control_deadline = 0;
 	SetToggleLock set_toggle_lock;
 	GetActiveMods get_active_mods;
@@ -1006,6 +1009,38 @@ bool handle_frame(uint32_t connection, const FrameHeader &h, const uint8_t *payl
 	in.request_id = h.request_id;
 
 	switch (type) {
+	case MessageType::ShaderCancelRequest: {
+		ShaderCancelRequest cancel;
+		if (!decode(h, payload, &cancel) || !cancel.target)
+			return write_error(h.request_id, "MALFORMED", "ShaderCancelRequest");
+		DesktopShaders::CancelRequest(cancel.target);
+		return true;
+	}
+	case MessageType::ShaderAnalysis:
+	case MessageType::ShaderQuery:
+	case MessageType::ShaderCompare:
+	case MessageType::ShaderRule:
+	case MessageType::ShaderArtifact: {
+		AcquireSRWLockExclusive(&queue_lock);
+		const bool accepted = reserved_replies < MAX_REPLIES;
+		if (accepted)
+			++reserved_replies;
+		ReleaseSRWLockExclusive(&queue_lock);
+		if (accepted) {
+			if (DesktopShaders::Submit(connection, h, payload, [](uint32_t id, std::vector<uint8_t> frame) {
+				AcquireSRWLockExclusive(&queue_lock);
+				if (id == queue_connection)
+					out_queue.push_back({DesktopSend::REPLY, std::move(frame), RANK_NONE});
+				ReleaseSRWLockExclusive(&queue_lock);
+				SetEvent(wake_event);
+			}))
+				return true;
+			AcquireSRWLockExclusive(&queue_lock);
+			--reserved_replies;
+			ReleaseSRWLockExclusive(&queue_lock);
+		}
+		return write_error(h.request_id, "BUSY", "ShaderAnalysis");
+	}
 	case MessageType::Ping: {
 		Ping ping;
 		if (!decode(h, payload, &ping)) {
@@ -1052,6 +1087,11 @@ bool handle_frame(uint32_t connection, const FrameHeader &h, const uint8_t *payl
 		if (!decode(h, payload, &in.hunt) || in.hunt.action > HUNT_CLEAR || in.hunt.kind > HUNT_RT
 				|| in.hunt.limit > 256 || (in.hunt.action != HUNT_QUERY && !in.hunt.id))
 			return write_error(h.request_id, "MALFORMED", "Hunt");
+		in.control_deadline = GetTickCount64() + 7000;
+		break;
+	case MessageType::RenderDiagnostics:
+		if (!decode(h, payload, &in.diagnostics) || !in.diagnostics.id || in.diagnostics.action > DIAG_CANCEL)
+			return write_error(h.request_id, "MALFORMED", "RenderDiagnostics");
 		in.control_deadline = GetTickCount64() + 7000;
 		break;
 	case MessageType::Profile:
@@ -1263,6 +1303,8 @@ void serve_connection(uint32_t connection)
 	}
 
 	connection_id = 0;
+	DesktopDiagnostics::Disconnect();
+	DesktopShaders::Disconnect();
 	// DisconnectNamedPipe drops what the client has not read yet, so the
 	// Error that closed the connection waits up to a second for the client
 	// to read it and close its end
@@ -1373,7 +1415,9 @@ void start(uint8_t render_api)
 	hello_info.capabilities = CAPABILITY_VARS | CAPABILITY_TOGGLE_LOCK | CAPABILITY_ACTIVE_MODS
 		| CAPABILITY_KEY_BINDINGS | CAPABILITY_RELOAD | CAPABILITY_TRIAL | CAPABILITY_SHARED_WATCH
 		| CAPABILITY_TRIGGER_BINDING | CAPABILITY_SWEEP_BINDINGS | CAPABILITY_BINDING_RESULT
-		| CAPABILITY_HUNTING | CAPABILITY_ANALYSIS | CAPABILITY_PROFILE
+		| CAPABILITY_HUNTING | CAPABILITY_ANALYSIS | CAPABILITY_PROFILE | CAPABILITY_SHADER_ANALYSIS
+		| (render_api == RENDER_D3D12 ? CAPABILITY_RENDER_DIAGNOSTICS : 0)
+		| CAPABILITY_LOD_DIAGNOSTICS
 		| (render_api == RENDER_D3D11 ? CAPABILITY_OVERLAY : 0);
 
 	wake_event = CreateEventW(NULL, FALSE, FALSE, NULL);
@@ -1611,6 +1655,7 @@ void DesktopChannelFrame(HackerDevice *device, HackerContext *hacker_context, ui
 	DesktopAnalysis::UpdateAnalysis(connection);
 	DesktopAnalysis::UpdateHunting(connection);
 	DesktopProfile::Advance(connection);
+	DesktopDiagnostics::Advance();
 	bool overlay = render_api == RENDER_D3D11 && device && hacker_context;
 	if (overlay)
 		DesktopOverlayBegin(device, hacker_context, swap_chain, connection);
@@ -1639,6 +1684,18 @@ void DesktopChannelFrame(HackerDevice *device, HackerContext *hacker_context, ui
 				DesktopChannelQueueError(in.request_id, error, "Hunt", in.connection);
 			else
 				DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::HuntState, in.request_id, reply, in.connection);
+			break;
+		}
+		case MessageType::RenderDiagnostics: {
+			RenderDiagnosticState reply;
+			const char *error = render_api != RENDER_D3D12 && in.diagnostics.action == DIAG_BEGIN &&
+					in.diagnostics.mode != DIAG_LOD ? "UNSUPPORTED"
+				: GetTickCount64() > in.control_deadline && in.diagnostics.action == DIAG_BEGIN ? "EXPIRED"
+				: DesktopDiagnostics::Request(in.diagnostics, reply, in.connection);
+			if (error)
+				DesktopChannelQueueError(in.request_id, error, "RenderDiagnostics", in.connection);
+			else
+				DesktopChannelQueueMessage(DesktopSend::REPLY, MessageType::RenderDiagnosticState, in.request_id, reply, in.connection);
 			break;
 		}
 		case MessageType::Profile: {

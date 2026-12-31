@@ -33,8 +33,11 @@ bin\ray_mesh.exe || exit /b 1
 "%dxc%" -nologo -T cs_6_0 -E main -Fo bin\skin_cs.cso skin_cs.hlsl || exit /b 1
 "%dxc%" -nologo -T cs_6_0 -E main -D RIGID -Fo bin\skin_rigid_cs.cso skin_cs.hlsl || exit /b 1
 "%dxc%" -nologo -T cs_6_0 -E main -D MERGED -Fo bin\skin_merged_cs.cso skin_cs.hlsl || exit /b 1
+"%dxc%" -nologo -T vs_6_0 -E vs -Fo bin\lod_vs.cso lod.hlsl || exit /b 1
+"%dxc%" -nologo -T ps_6_0 -E ps -Fo bin\lod_ps.cso lod.hlsl || exit /b 1
 "%dxc%" -nologo -T vs_6_0 -E vs -Fo bin\draw_vs.cso draw.hlsl || exit /b 1
 "%dxc%" -nologo -T vs_6_0 -E vs -D UV -Fo bin\draw_vs_uv.cso draw.hlsl || exit /b 1
+"%dxc%" -nologo -T vs_6_0 -E vs -D PREVIOUS_UV -Fo bin\draw_vs_previous.cso draw.hlsl || exit /b 1
 "%dxc%" -nologo -T vs_6_0 -E vs -D UNUSED_UV -Fo bin\draw_vs_unused_uv.cso draw.hlsl || exit /b 1
 "%dxc%" -nologo -T vs_6_0 -E vs -D MERGED -Fo bin\draw_vs_merged.cso draw.hlsl || exit /b 1
 "%dxc%" -nologo -T vs_6_0 -E vs -D CAPTURE -Fo bin\draw_vs_capture.cso draw.hlsl || exit /b 1

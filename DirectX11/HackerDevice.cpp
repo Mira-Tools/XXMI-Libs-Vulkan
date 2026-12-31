@@ -14,6 +14,7 @@
 #include "lock.h"
 
 #include "HackerDevice.h"
+#include "lod/Geometry.h"
 #include "FrameAnalysis.h"
 
 #include <D3Dcompiler.h>
@@ -787,8 +788,6 @@ static bool ReplaceHLSLShader(__in UINT64 hash, const wchar_t *pShaderType,
 			// Compile replacement.
 			LogInfo("    compiling replacement HLSL code with shader model %s\n", tmpShaderModel);
 
-			// TODO: Add #defines for StereoParams and IniParams
-
 			ID3DBlob *errorMsgs = nullptr;
 			ID3DBlob *compiledOutput = 0;
 			// Pass the real filename and use the standard include handler so that
@@ -1064,8 +1063,6 @@ static bool DecompileAndPossiblyPatchShader(__in UINT64 hash,
 		tmpShaderModel = shaderModel.c_str();
 
 	LogInfo("    compiling fixed HLSL code with shader model %s, size = %Iu\n", tmpShaderModel, decompiledCode.size());
-
-	// TODO: Add #defines for StereoParams and IniParams
 
 	ID3DBlob *pErrorMsgs = nullptr;
 	ID3DBlob *pCompiledOutput = NULL;
@@ -1732,28 +1729,20 @@ STDMETHODIMP HackerDevice::CreateUnorderedAccessView(THIS_
 	// The override lookup below only ever has an effect when some
 	// TextureOverride resizes UAVs, and it takes the global lock and walks
 	// the resource's candidate list, so skip it otherwise:
-	if (pDesc && G->any_override_num_elements) {
+	if (pDesc && pDesc->ViewDimension == D3D11_UAV_DIMENSION_BUFFER && G->any_override_num_elements) {
+		UINT elements = 0;
+		if (ResourceHandleInfo::resized_buffers.load(std::memory_order_relaxed))
+			if (const auto *info = GetResourceHandleInfo(pResource))
+				elements = info->mesh_uav_elements;
 		TextureOverrideMatches matches;
-		
 		find_texture_overrides_for_resource(pResource, &matches, NULL);
-
-		if (!matches.empty()) {
-			TextureOverride* textureOverride = NULL;
-			int override_num_elements = -1;
-
-			for (unsigned i = 0; i < matches.size(); i++) {
-				textureOverride = matches[i];
-				if (textureOverride->override_num_elements > override_num_elements) {
-					override_num_elements = textureOverride->override_num_elements - pDesc->Buffer.FirstElement;
-				}
-			}
-
-			if (override_num_elements != -1 && pDesc->Buffer.NumElements < (UINT)override_num_elements) {
-				D3D11_UNORDERED_ACCESS_VIEW_DESC pNewDesc = *pDesc;
-				pNewDesc.Buffer.NumElements = override_num_elements;
-				//LogOverlayW(LOG_INFO, L"UAV resized: %d->%d\n", pDesc->Buffer.NumElements, override_num_elements);
-				return mOrigDevice1->CreateUnorderedAccessView(pResource, &pNewDesc, ppUAView);
-			}
+		for (auto *section : matches)
+			if (section->override_num_elements > 0)
+				elements = (std::max)(elements, UINT(section->override_num_elements));
+		if (elements > pDesc->Buffer.FirstElement && elements - pDesc->Buffer.FirstElement > pDesc->Buffer.NumElements) {
+			auto desc = *pDesc;
+			desc.Buffer.NumElements = elements - desc.Buffer.FirstElement;
+			return mOrigDevice1->CreateUnorderedAccessView(pResource, &desc, ppUAView);
 		}
 	}
 
@@ -2151,10 +2140,6 @@ static bool check_texture_override_iteration(TextureOverride *textureOverride)
 
 // Template specialisations to override resource descriptions.
 // TODO: Refactor this to use common code with CustomResource.
-// TODO: Add overrides for BindFlags since they can affect the stereo mode.
-// Maybe MiscFlags as well in case we need to do something like forcing a
-// buffer to be unstructured to allow it to be steroised when
-// StereoFlagsDX10=0x000C000.
 
 template <typename DescType>
 static void override_resource_desc_common_2d_3d(DescType *desc, TextureOverride *textureOverride)
@@ -2224,7 +2209,7 @@ static void RememberResourceInfo(uint32_t hash, const DescType *desc, bool data_
 template <typename DescType>
 static const DescType* process_texture_override(uint32_t hash,
 		const DescType *origDesc,
-		DescType *newDesc)
+		DescType *newDesc, const D3D11_SUBRESOURCE_DATA *initial = nullptr, UINT *elements = nullptr)
 {
 	CriticalSectionGuard(&G->resource_creation_overrides_lock);
 	TextureOverrideMatches matches;
@@ -2233,7 +2218,6 @@ static const DescType* process_texture_override(uint32_t hash,
 	unsigned i;
 
 	find_texture_overrides(hash, origDesc, &matches, NULL);
-
 	if (origDesc && !matches.empty()) {
 		// There is at least one matching texture override, which means
 		// we may possibly be altering the resource description. Make a
@@ -2241,11 +2225,7 @@ static const DescType* process_texture_override(uint32_t hash,
 		*newDesc = *origDesc;
 		ret = newDesc;
 
-		// We go through each matching texture override applying any
-		// resource description and stereo mode overrides. The texture
-		// overrides with higher priorities come later in the list, so
-		// if there are any conflicts they will override the earlier
-		// lower priority ones.
+		// Higher-priority overrides apply last.
 		for (i = 0; i < matches.size(); i++) {
 			textureOverride = matches[i];
 
@@ -2260,6 +2240,29 @@ static const DescType* process_texture_override(uint32_t hash,
 				continue;
 
 			override_resource_desc(newDesc, textureOverride);
+		}
+	}
+
+	if constexpr (std::is_same_v<DescType, D3D11_BUFFER_DESC>) {
+		if (origDesc && (origDesc->BindFlags & D3D11_BIND_VERTEX_BUFFER) && elements) {
+			Mesh::ResizeIndex::Size size{};
+			const auto &sizes = G->buffer_sizes;
+			if (initial && initial->pSysMem && matches.empty() && !sizes.layouts.empty())
+				size = sizes.match({static_cast<const uint8_t *>(initial->pSysMem), origDesc->ByteWidth});
+			// An empty SO allocation has no identity. Reserve capacity only. The producer still needs its digest.
+			else if (!initial && !sizes.stream_outputs.empty() && origDesc->Usage == D3D11_USAGE_DEFAULT &&
+			    (origDesc->BindFlags & ~D3D11_BIND_SHADER_RESOURCE) == (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_STREAM_OUTPUT) &&
+			    !origDesc->CPUAccessFlags && !origDesc->MiscFlags && !origDesc->StructureByteStride) {
+				if (auto it = sizes.stream_outputs.find(origDesc->ByteWidth); it != sizes.stream_outputs.end())
+					size.bytes = it->second;
+			}
+			if (size.bytes > ret->ByteWidth) {
+				if (ret == origDesc)
+					*newDesc = *origDesc;
+				newDesc->ByteWidth = size.bytes;
+				*elements = size.elements;
+				return newDesc;
+			}
 		}
 	}
 
@@ -2291,12 +2294,28 @@ STDMETHODIMP HackerDevice::CreateBuffer(THIS_
 		hash = crc32c_hw(hash, pDesc, sizeof(D3D11_BUFFER_DESC));
 
 	// Override custom settings?
-	pNewDesc = process_texture_override(hash, pDesc, &newDesc);
+	UINT elements = 0;
+	pNewDesc = process_texture_override(hash, pDesc, &newDesc, pInitialData, &elements);
 
+	// D3D11 reads the entire enlarged descriptor from the initial data.
+	std::unique_ptr<uint8_t[]> padded;
+	D3D11_SUBRESOURCE_DATA upload{};
+	if (pInitialData && pInitialData->pSysMem && pNewDesc && pNewDesc->ByteWidth > pDesc->ByteWidth) {
+		padded.reset(new (std::nothrow) uint8_t[pNewDesc->ByteWidth]());
+		if (!padded)
+			return E_OUTOFMEMORY;
+		memcpy(padded.get(), pInitialData->pSysMem, pDesc->ByteWidth);
+		upload.pSysMem = padded.get();
+		pInitialData = &upload;
+	}
 	HRESULT hr = mOrigDevice1->CreateBuffer(pNewDesc, pInitialData, ppBuffer);
 
 	if (hr == S_OK && ppBuffer && *ppBuffer)
 	{
+		uint64_t version = 0;
+		if (data_hash && (pNewDesc->Usage == D3D11_USAGE_IMMUTABLE || pNewDesc->Usage == D3D11_USAGE_DEFAULT) &&
+		    (pNewDesc->BindFlags & (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER)))
+			version = LodSnapshots::capture(data_hash, pInitialData->pSysMem, pDesc->ByteWidth);
 		EnterCriticalSectionPretty(&G->mResourcesLock);
 			ResourceHandleInfo *handle_info = &G->mResources[*ppBuffer];
 			ForgetTextureOverrideMiss(*ppBuffer);
@@ -2307,6 +2326,22 @@ STDMETHODIMP HackerDevice::CreateBuffer(THIS_
 			handle_info->data_hash = data_hash;
 
 			handle_info->buffer_desc = *pNewDesc;
+			handle_info->mesh_uav_elements = elements;
+			if (pNewDesc->ByteWidth > pDesc->ByteWidth && (pInitialData || (pDesc->BindFlags & D3D11_BIND_STREAM_OUTPUT))) {
+				handle_info->original_buffer_bytes = pDesc->ByteWidth;
+				ResourceHandleInfo::resized_buffers.store(true, std::memory_order_relaxed);
+			}
+			handle_info->mesh_version = pNewDesc->ByteWidth == pDesc->ByteWidth ||
+				(padded && pNewDesc->Usage == D3D11_USAGE_IMMUTABLE) ? version : 0;
+			if (data_hash && pNewDesc->Usage == D3D11_USAGE_DEFAULT &&
+			    (pNewDesc->BindFlags & (D3D11_BIND_VERTEX_BUFFER | D3D11_BIND_INDEX_BUFFER)) &&
+			    !(pNewDesc->BindFlags & D3D11_BIND_RENDER_TARGET) && pDesc->ByteWidth == pNewDesc->ByteWidth)
+				handle_info->lod_buffer_epoch = LodSnapshots::buffer_epoch();
+			if ((pNewDesc->Usage == D3D11_USAGE_IMMUTABLE || (pNewDesc->BindFlags & D3D11_BIND_STREAM_OUTPUT)) &&
+			    (pNewDesc->BindFlags & D3D11_BIND_VERTEX_BUFFER)) {
+				static std::atomic_uint64_t next_buffer;
+				handle_info->resource_generation = next_buffer.fetch_add(1, std::memory_order_relaxed) + 1;
+			}
 
 		LeaveCriticalSection(&G->mResourcesLock);
 		new ResourceReleaseTracker(*ppBuffer);
@@ -2371,7 +2406,6 @@ static bool heuristic_could_be_possible_resolution(unsigned width, unsigned heig
 	if (width < 640 || height < 480)
 		return false;
 
-	// Assume square textures are not a resolution, like 3D Vision:
 	if (width == height)
 		return false;
 
@@ -2851,6 +2885,9 @@ STDMETHODIMP HackerDevice::CreateGeometryShaderWithStreamOutput(THIS_
 
 	HRESULT hr = mOrigDevice1->CreateGeometryShaderWithStreamOutput(pShaderBytecode, BytecodeLength, pSODeclaration,
 		NumEntries, pBufferStrides, NumStrides, RasterizedStream, pClassLinkage, ppGeometryShader);
+	if (hr == S_OK && ppGeometryShader && *ppGeometryShader && RasterizedStream == D3D11_SO_NO_RASTERIZED_STREAM &&
+	    NumStrides == 1 && pBufferStrides)
+		(*ppGeometryShader)->SetPrivateData(IID_LodStreamStride, sizeof(UINT), pBufferStrides);
 	LogInfo("  returns result = %x, handle = %p\n", hr, (ppGeometryShader ? *ppGeometryShader : NULL));
 
 	return hr;

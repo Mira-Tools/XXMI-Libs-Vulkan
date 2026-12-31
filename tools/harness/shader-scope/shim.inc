@@ -1,6 +1,9 @@
 #include <initializer_list>
 
+#include "DirectX11/desktop/RenderDiagnostics.h"
 #include "DirectX11/dx12/FrameDriver.h"
+#include "DirectX11/dx12/Dx12CommandQueue.h"
+#include "DirectX11/dx12/Dx12CommandList.h"
 #include "DirectX11/dx12/PipelineRegistry.h"
 #include "DirectX11/dx12/ShimContext.h"
 #include "DirectX11/dx12/ShimDevice.h"
@@ -530,6 +533,199 @@ static void shim_queue_lifetime_probe(const ShimInterfaces &shim, const ShimSymb
     collect();
 }
 
+struct FailedWaitQueue final : ID3D12CommandQueue {
+    bool attempted = false;
+    HRESULT STDMETHODCALLTYPE Wait(ID3D12Fence *, UINT64) override {
+        attempted = true;
+        return E_OUTOFMEMORY;
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void **) override { return E_NOINTERFACE; }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 1; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID, UINT *, void *) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID, UINT, const void *) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID, const IUnknown *) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE SetName(LPCWSTR) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID, void **) override { return E_NOTIMPL; }
+    void STDMETHODCALLTYPE UpdateTileMappings(ID3D12Resource *, UINT, const D3D12_TILED_RESOURCE_COORDINATE *,
+        const D3D12_TILE_REGION_SIZE *, ID3D12Heap *, UINT, const D3D12_TILE_RANGE_FLAGS *, const UINT *,
+        const UINT *, D3D12_TILE_MAPPING_FLAGS) override {}
+    void STDMETHODCALLTYPE CopyTileMappings(ID3D12Resource *, const D3D12_TILED_RESOURCE_COORDINATE *,
+        ID3D12Resource *, const D3D12_TILED_RESOURCE_COORDINATE *, const D3D12_TILE_REGION_SIZE *,
+        D3D12_TILE_MAPPING_FLAGS) override {}
+    void STDMETHODCALLTYPE ExecuteCommandLists(UINT, ID3D12CommandList *const *) override {}
+    void STDMETHODCALLTYPE SetMarker(UINT, const void *, UINT) override {}
+    void STDMETHODCALLTYPE BeginEvent(UINT, const void *, UINT) override {}
+    void STDMETHODCALLTYPE EndEvent() override {}
+    HRESULT STDMETHODCALLTYPE Signal(ID3D12Fence *, UINT64) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetTimestampFrequency(UINT64 *) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetClockCalibration(UINT64 *, UINT64 *) override { return E_NOTIMPL; }
+    D3D12_COMMAND_QUEUE_DESC STDMETHODCALLTYPE GetDesc() override { return {}; }
+};
+
+static void shim_preserving_write_probe(const ShimInterfaces &shim, const ShimSymbols &symbols,
+        ID3D12Device *device, ID3D12CommandQueue *main_queue) {
+    using Resources = Dx12GameListResources;
+    using Prepare = bool (*)(Resources *, ShimResource *, D3D12_RESOURCE_STATES, bool);
+    using Finish = void (*)(Resources *);
+    auto prepare = symbols.find<Prepare>("xxmishim!Dx12GameListResources::Prepare");
+    auto commit = symbols.find<Finish>("xxmishim!Dx12GameListResources::CommitWrites");
+    auto destroy = symbols.find<Finish>("xxmishim!Dx12GameListResources::~Dx12GameListResources");
+    auto submit = symbols.find<void (*)()>("xxmishim!Dx12ShimSubmit");
+    D3D12_COMMAND_QUEUE_DESC desc = {};
+    ComPtr<ID3D12CommandQueue> writer;
+    check(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&writer)));
+    const UINT values[] = {13, 29};
+    auto input = shim_buffer(shim, sizeof(values), D3D11_BIND_UNORDERED_ACCESS, values);
+    auto resolve = symbols.find<void (*)(Dx12DeferredWrites *, ID3D12CommandQueue *)>("xxmishim!Dx12DeferredWrites::Submit");
+    using namespace DesktopProtocol;
+    auto diagnostics = symbols.find<decltype(&DesktopDiagnostics::Request)>("xxmishim!DesktopDiagnostics::Request");
+    RenderDiagnosticState start;
+    if (auto *error = diagnostics({DIAG_BEGIN, 1, DIAG_DEPENDENCIES, 120000}, start, 0))
+        throw std::runtime_error(error);
+    expect(start.recording, "dependency recording inactive");
+    enum class Case { Ready, Fresh, Busy, PreviousQueue, Chain, Cross, Abandon, FailedWait };
+    auto run = [&](Case scenario, ID3D12CommandQueue *consumer) {
+        const UINT previous[] = {7, 19};
+        auto output = shim_buffer(shim, sizeof(values), D3D11_BIND_UNORDERED_ACCESS, previous);
+        auto other = shim_buffer(shim, sizeof(values), D3D11_BIND_UNORDERED_ACCESS, previous);
+        submit();
+        wait_for_shim(shim);
+        auto *buffer = ShimResourceOf(output.Get());
+        ComPtr<ID3D12CommandAllocator> allocators[2];
+        ComPtr<ID3D12GraphicsCommandList> lists[2];
+        for (UINT i = 0; i < 2; ++i) {
+            check(device->CreateCommandAllocator(desc.Type, IID_PPV_ARGS(&allocators[i])));
+            check(device->CreateCommandList(0, desc.Type, allocators[i].Get(), nullptr, IID_PPV_ARGS(&lists[i])));
+        }
+        ID3D12CommandList *first = lists[0].Get(), *second = lists[1].Get();
+        ComPtr<ID3D12Resource> busy;
+        if (scenario != Case::Fresh && scenario != Case::Ready) {
+            check(lists[1]->Close());
+            auto *prior = scenario == Case::PreviousQueue ? main_queue : writer.Get();
+            prior->ExecuteCommandLists(1, &second);
+            check(lists[1]->Reset(allocators[1].Get(), nullptr));
+            if (scenario == Case::Busy)
+                busy = buffer->resource;
+            auto rename = symbols.find<decltype(&ShimRenameResource)>("xxmishim!ShimRenameResource");
+            expect(rename(buffer, true), "could not save previous backing");
+            submit();
+            wait_for_shim(shim);
+        }
+        auto record = [&](UINT index) {
+            auto *list = lists[index].Get();
+            alignas(Resources) unsigned char storage[sizeof(Resources)];
+            std::unique_ptr<Resources, Finish> resources(
+                new (storage) Resources(reinterpret_cast<Dx12GraphicsCommandList *>(list)), destroy);
+            if (!prepare(resources.get(), buffer, D3D12_RESOURCE_STATE_COPY_DEST, false))
+                return false;
+            list->CopyBufferRegion(buffer->resource, index * sizeof(UINT), ShimResourceOf(input.Get())->resource,
+                index * sizeof(UINT), sizeof(UINT));
+            if (index == 1) {
+                auto *target = ShimResourceOf(other.Get());
+                if (!prepare(resources.get(), target, D3D12_RESOURCE_STATE_COPY_DEST, false))
+                    return false;
+                list->CopyBufferRegion(target->resource, 0, ShimResourceOf(input.Get())->resource, 0, sizeof(values));
+            }
+            commit(resources.get());
+            return true;
+        };
+        expect(record(0), "first buffer write was rejected");
+        check(lists[0]->Close());
+        expect(!record(1), "an unsubmitted writer did not block a preserving copy");
+        if (scenario == Case::Busy)
+            for (unsigned i = 0; i < 256; ++i)
+                expect(!record(1), "repeated preparation bypassed the pending writer");
+        ComPtr<ID3D12Fence> gate, done, link;
+        ComPtr<ID3D12CommandQueue> middle;
+        check(shim.native_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate)));
+        check(shim.native_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&done)));
+        if (scenario == Case::Chain) {
+            check(device->CreateCommandQueue(&desc, IID_PPV_ARGS(&middle)));
+            check(shim.native_device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&link)));
+            check(middle->Wait(gate.Get(), 1));
+            check(middle->Signal(link.Get(), 1));
+            check(writer->Wait(link.Get(), 1));
+        } else {
+            auto *queue = (scenario == Case::Ready || scenario == Case::FailedWait) ? static_cast<Dx12CommandQueue *>(writer.Get())->mOrig : writer.Get();
+            check(queue->Wait(gate.Get(), 1));
+        }
+        writer->ExecuteCommandLists(1, &first);
+        auto *original = buffer->resource;
+        bool accepted = record(1);
+        check(lists[1]->Close());
+        bool failed_safely = false;
+        if (scenario == Case::FailedWait) {
+            auto &batch = static_cast<Dx12GraphicsCommandList *>(lists[1].Get())->mDeferredWrites;
+            FailedWaitQueue failed;
+            if (accepted && batch) {
+                resolve(batch.get(), &failed);
+                failed_safely = failed.attempted && buffer->resource == original;
+            }
+        }
+        if (scenario == Case::Abandon)
+            check(lists[1]->Reset(allocators[1].Get(), nullptr));
+        else
+            consumer->ExecuteCommandLists(1, &second);
+        if (scenario == Case::Cross)
+            wait_for_shim(shim);
+        check(gate->Signal(1));
+        check(writer->Signal(done.Get(), 1));
+        check(done->SetEventOnCompletion(1, nullptr));
+        wait_for_shim(shim);
+        if (scenario == Case::FailedWait)
+            expect(failed_safely, "failed wait exposed an unfinished write");
+        expect(accepted, "submitted writer blocked the next preserving buffer write");
+        if (scenario == Case::Cross || scenario == Case::Abandon) {
+            const UINT intact[] = {values[0], previous[1]};
+            expect_buffer(shim, output.Get(), intact, sizeof(intact), "skipped write did not retain the producer's whole result");
+            expect_buffer(shim, other.Get(), previous, sizeof(previous), "a skipped operation wrote its other output");
+            if (scenario == Case::Abandon)
+                return;
+            writer->ExecuteCommandLists(1, &second);
+            check(writer->Signal(done.Get(), 2));
+            check(done->SetEventOnCompletion(2, nullptr));
+        }
+        expect_buffer(shim, output.Get(), values, sizeof(values), "preserving copy lost an ordered buffer write");
+        expect_buffer(shim, other.Get(), values, sizeof(values), "a permitted operation lost its other output");
+    };
+    run(Case::Ready, writer.Get());
+    run(Case::Ready, main_queue);
+    run(Case::Busy, writer.Get());
+    run(Case::Cross, main_queue);
+    run(Case::Fresh, writer.Get());
+    run(Case::PreviousQueue, writer.Get());
+    run(Case::Chain, writer.Get());
+    run(Case::Abandon, writer.Get());
+    run(Case::FailedWait, writer.Get());
+    RenderDiagnosticState result;
+    expect(!diagnostics({DIAG_END, 1}, result, 0) && !result.recording, "could not freeze dependency history");
+    bool ordered = false, waited = false, blocked = false, failed = false;
+    RenderDiagnosticState queue_page;
+    expect(!diagnostics({DIAG_QUERY, 1, 0, 0, 0, 128, true}, queue_page, 0) && !queue_page.more, "queue page unavailable");
+    for (const auto &event : queue_page.events) {
+        if (event.stage == "dependency" && event.reason == "same_queue")
+            ordered |= event.producer && event.producer == event.consumer && event.required > event.completed;
+        if (event.stage == "dependency" && event.reason == "wait_submitted")
+            waited |= event.producer && event.producer != event.consumer && event.fence && event.required > event.completed;
+        if (event.stage == "cannot_wait")
+            blocked |= event.reason == "upstream_signal_missing" && event.required > event.completed;
+        if (event.stage == "queue" && event.reason == "wait_failed")
+            failed |= event.list && event.producer && event.consumer && event.fence;
+    }
+    expect(ordered && waited && blocked && failed, "dependency history did not distinguish the queue decisions");
+    expect(result.failures > 256 && result.events.empty() && queue_page.events.size() > result.dependencies,
+        "rolling failure history displaced the earlier queue decisions");
+    RenderDiagnosticState next, stale, failures;
+    expect(!diagnostics({DIAG_BEGIN, 2, DIAG_FAILURES, 120000}, next, 0) && next.events.empty(),
+        "a new recording inherited the previous history");
+    expect(diagnostics({DIAG_CANCEL, 1}, stale, 0) != nullptr, "late cancellation stopped a newer recording");
+    run(Case::Ready, writer.Get());
+    expect(!diagnostics({DIAG_END, 2}, failures, 0) && !failures.dependencies && failures.failures == 1 &&
+        failures.reasons.size() == 1 && failures.reasons[0].reason == "pending_write",
+        "failure-only recording did not isolate the blocked preparation");
+}
+
 static void shim_queue_budget_probe(const ShimInterfaces &shim, const ShimSymbols &symbols, ID3D12CommandQueue *main_queue) {
     using QueueWaits = void (*)(ID3D12CommandQueue *, UINT64, bool);
     auto queue_waits = symbols.find<QueueWaits>("xxmishim!Dx12ShimQueueWaits");
@@ -544,9 +740,14 @@ static void shim_queue_budget_probe(const ShimInterfaces &shim, const ShimSymbol
     auto buffer = shim_buffer(shim, sizeof(data), D3D11_BIND_VERTEX_BUFFER, &data);
     check(main_queue->Wait(gate.Get(), 1));
     submit();
+    using namespace DesktopProtocol;
+    auto diagnostics = symbols.find<decltype(&DesktopDiagnostics::Request)>("xxmishim!DesktopDiagnostics::Request");
+    RenderDiagnosticState start, result;
+    expect(!diagnostics({DIAG_BEGIN, 3, DIAG_FAILURES, 120000}, start, 0), "could not start queue probe");
     for (auto &queue : queues)
         queue_waits(queue.Get(), 0, false);
     check(gate->Signal(1));
+    expect(!diagnostics({DIAG_END, 3}, result, 0) && !result.failures, "reachability checks counted as failed submissions");
 }
 
 static void shim_registry_probe(const ShimSymbols &symbols, ID3D12Device *device, const fs::path &shader_path) {
@@ -791,6 +992,8 @@ static void shim_probe(const wchar_t *mode, const fs::path &dll, const fs::path 
             shim_unsupported_bindings_probe(shim, shader_path, !wcscmp(mode, L"bindings-ray-query"));
         else if (!wcscmp(mode, L"queue-lifetime"))
             shim_queue_lifetime_probe(shim, symbols, device.Get());
+        else if (!wcscmp(mode, L"preserving-write"))
+            shim_preserving_write_probe(shim, symbols, device.Get(), queue.Get());
         else if (!wcscmp(mode, L"queue-budget"))
             shim_queue_budget_probe(shim, symbols, queue.Get());
         else if (present_queues)

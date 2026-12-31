@@ -1,4 +1,6 @@
 #include "../Globals.h"
+#include "../lod/Program.h"
+#include "../desktop/RenderDiagnostics.h"
 #include "../ShaderStats.h"
 #include "../RenderTrace.h"
 #include "Dx12CommandQueue.h"
@@ -232,6 +234,90 @@ void Dx12GraphicsCommandList::SkinCheck::Resolve(SkinObservation &write, ID3D12C
 	write.bytes = (*window)[Cache::Output].bytes;
 }
 
+static void submit_skin_observations(Dx12GraphicsCommandList *list, ID3D12CommandQueue *queue,
+	UINT64 order, Mesh::Batch &batch)
+{
+	const bool measure = G->dx12_dump_hashes && Mesh::Runtime::monitoring();
+	const auto program = list->mSkinProgram.lock();
+	if (!program) {
+		dx12_skin_meshes.Submit(list->mSkinObservations, queue, order, G->frame_no, measure);
+		return;
+	}
+	// A repeated pass needs its own producer check but can share the four upload checks.
+	decltype(list->mMeshProofs) pending;
+	std::array<Mesh::BufferDecision, std::tuple_size_v<decltype(pending)>> parts;
+	std::array<uint8_t, SkinMeshTracker::limit> decisions;
+	size_t used = 0;
+	size_t count = 0;
+	dx12_skin_meshes.Submit(list->mSkinObservations, queue, order, G->frame_no, measure,
+		[&](const SkinObservation &write, const SkinObservation &fetch) {
+			const auto &p = write.fingerprint;
+			if (program->generation != p.generation)
+				return;
+			const auto &c = fetch.fingerprint;
+			const auto &mesh = *std::get<std::optional<SkinMesh>>(write.binding);
+			const auto &uv = std::get<SkinTexcoord>(fetch.binding);
+			const auto input = Dx12SkinInput({p.shader, {p.versions[0], p.position, p.position_data, UINT(write.bytes)},
+				{p.versions[1], p.blend, mesh.weights_hash, mesh.count * mesh.weight_stride}, mesh.stride}, uv, c);
+			if (DesktopDiagnostics::active.load(std::memory_order_relaxed) & 2)
+				DesktopDiagnostics::RecordMesh(G->frame_no, !write.pending_skin && p.applied && p.applied != p.blend && p.applied != p.position ?
+					"mesh_override_mismatch" : "mesh_matched_views", {p.generation, p.shader, uv.index.hash, 0, uv.hash, p.blend});
+			Dx12GraphicsCommandList::MeshProof proof;
+			if (fetch.replacement && c.diagnostic_only) {
+				if (!fetch.pending_skin || fetch.pending_skin != write.pending_skin || !p.applied)
+					return;
+				DrawCallInfo call;
+				program->runtime->observe(*program, input, call);
+				if (call.mesh_recovery != p.applied)
+					return;
+				proof.ticket = {program->generation, call.mesh_slot};
+				proof.hash = p.applied;
+			} else if (auto ticket = Mesh::Runtime::observe_skin(*program, input, write.pending_skin ? 0 : p.applied)) {
+				proof.ticket = *ticket;
+			} else
+				return;
+			proof.sources = {{{mesh.source_va, mesh.source_serial, p.versions[0]},
+				{uv.va, uv.serial, c.versions[0]}, {mesh.weights_va, mesh.weights_serial, p.versions[1]},
+				{uv.index_va, uv.index_serial, c.versions[1]}}};
+			const Mesh::BufferDecision part{{c.generation, c.index_slot}, c.index_hash};
+			size_t i = 0;
+			while (i < count && (pending[i].ticket != proof.ticket || pending[i].sources != proof.sources ||
+			    pending[i].hash != proof.hash || parts[i].hash != part.hash || parts[i].ticket != part.ticket))
+				++i;
+			if (i == pending.size())
+				return;
+			if (i == count) {
+				parts[i] = part;
+				pending[count++] = proof;
+			}
+			if (proof.hash) {
+				const auto offset = size_t(&fetch - list->mSkinObservations.data());
+				std::fill(decisions.begin() + used, decisions.begin() + offset, uint8_t(0));
+				decisions[offset] = uint8_t(i + 1);
+				used = offset + 1;
+			}
+		});
+	uint32_t accepted = 0;
+	for (size_t i = 0; i < count; ++i) {
+		const auto &proof = pending[i];
+		const bool visible = proof.visible(queue);
+		if (proof.hash) {
+			const bool valid = visible && Mesh::Runtime::valid(proof.ticket, proof.hash) &&
+				(!parts[i].hash || program->runtime->valid_buffer(parts[i]));
+			if (valid)
+				accepted |= 1u << (i + 1);
+			DesktopDiagnostics::RecordMesh(G->frame_no, valid ? "mesh_skin_recovered" :
+				visible ? "mesh_skin_revoked" : "mesh_skin_unverified", {proof.ticket.generation, 0, 0, 0, 0, proof.hash});
+		} else if (visible)
+			batch.append(proof.ticket);
+	}
+	for (size_t i = 0; accepted && i < used; ++i) {
+		if (!(accepted & (1u << decisions[i])))
+			continue;
+		*list->mSkinObservations[i].replacement = 1;
+	}
+}
+
 void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandLists, ID3D12CommandList *const *ppCommandLists)
 {
 	// Uploads, poses, scene, optional masks and a timestamp on each side.
@@ -251,6 +337,7 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 	bool buffer_writes = false, locked;
 	bool trace = false;
 	bool skin_observations = false;
+	bool lod = false, mesh = false;
 	UINT i;
 
 	if (!ppCommandLists) {
@@ -283,6 +370,8 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 		Dx12GraphicsCommandList *proxy = static_cast<Dx12GraphicsCommandList*>(ppCommandLists[i]);
 		draws += proxy->mRecordedDraws;
 		skin_observations |= !proxy->mSkinObservations.empty();
+		lod |= !proxy->mLod.entries.empty();
+		mesh |= proxy->mMeshCount != 0;
 		if (proxy->mCaptureFence)
 			captures.push_back(proxy->mCaptureFence);
 		if (proxy->mRays.has_dxr)
@@ -302,6 +391,8 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 			object->AddRef();
 			pins.push_back(object);
 		}
+		if (proxy->mDeferredWrites)
+			proxy->mDeferredWrites->Submit(mOrig);
 		if (!proxy->mPins.empty())
 			needed = max(needed, proxy->mShimFence);
 		// What was worked out for its draws went by the queue, see
@@ -369,12 +460,13 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 			}
 		}
 	}
-	locked = buffer_writes || !texture_uploads.empty() || trace || skin_observations;
+	locked = buffer_writes || !texture_uploads.empty() || trace || skin_observations || mesh;
 	if (locked)
 		Dx12QueueLock(mOrig);
 	if (buffer_writes || trace || skin_observations)
 		order = Dx12QueueExecutes(mOrig);
-	if (buffer_writes || skin_observations) {
+	Mesh::Batch mesh_submissions;
+	if (buffer_writes || skin_observations || mesh) {
 		Profiling::Spike::Scope spike(Profiling::Spike::DX12_EXECUTE_WRITES);
 		for (i = 0; i < NumCommandLists; ++i) {
 			if (lists[i] == ppCommandLists[i])
@@ -382,10 +474,18 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 			auto *proxy = static_cast<Dx12GraphicsCommandList*>(ppCommandLists[i]);
 			if (!proxy->mBufferWrites.empty())
 				Dx12BufferWritesExecuted(&proxy->mBufferWrites, mOrig, order, &buffer_uploads, &hash_ticks);
+			for (UINT j = 0; j < proxy->mMeshCount; ++j) {
+				const auto &proof = proxy->mMeshProofs[j];
+				if (proof.predicate)
+					*proof.predicate = (!proof.prerequisite || *proof.prerequisite) &&
+						proof.visible(mOrig) && Mesh::Runtime::valid(proof.ticket, proof.hash);
+				else if (proof.visible(mOrig))
+					mesh_submissions.append(proof.ticket);
+			}
 			for (const auto &check : proxy->mSkinChecks)
 				check.Resolve(proxy->mSkinObservations[check.observation], mOrig);
 			if (!proxy->mSkinObservations.empty())
-				dx12_skin_meshes.Submit(proxy->mSkinObservations, mOrig, order, G->frame_no);
+				submit_skin_observations(proxy, mOrig, order, mesh_submissions);
 		}
 	}
 	if (start.QuadPart)
@@ -447,6 +547,17 @@ void STDMETHODCALLTYPE Dx12CommandQueue::ExecuteCommandLists(UINT NumCommandList
 		if (dx12_sample_rays)
 			QueryPerformanceCounter(&submitted);
 		mOrig->ExecuteCommandLists(timed.count, timed.lists);
+		if (mesh_submissions.count)
+			mesh_submissions.submit();
+		if (lod) {
+			for (i = 0; i < NumCommandLists; ++i) {
+				if (lists[i] == ppCommandLists[i])
+					continue;
+				auto *proxy = static_cast<Dx12GraphicsCommandList *>(ppCommandLists[i]);
+				if (auto program = proxy->mLodProgram.lock(); program && !proxy->mLod.truncated)
+					program->submit(proxy->mLod.entries, proxy->mLodDevice, G->frame_no, uintptr_t(mOrig));
+			}
+		}
 		for (auto &capture : captures)
 			Dx12CaptureSubmitted(mOrig, *capture);
 	}
@@ -627,7 +738,8 @@ static const QueuedSignal* queued_signal(ID3D12Fence *fence, UINT64 value)
 
 // Whether the queue gets through what it was handed before order without
 // anything that no queue has been handed yet
-static bool queue_reaches(ID3D12CommandQueue *waiter, ID3D12CommandQueue *queue, UINT64 order, int depth)
+static bool queue_reaches(ID3D12CommandQueue *waiter, ID3D12CommandQueue *queue, UINT64 order, int depth,
+		const char **failure = nullptr)
 {
 	if (queue == waiter)
 		return true;
@@ -637,10 +749,13 @@ static bool queue_reaches(ID3D12CommandQueue *waiter, ID3D12CommandQueue *queue,
 		if (wait.queue != queue || wait.order >= order || wait.fence->GetCompletedValue() >= wait.value)
 			continue;
 		// Queues of a game that wait in a circle are not ours to wait for
-		if (depth >= QUEUED_WAIT_DEPTH)
+		if (depth >= QUEUED_WAIT_DEPTH) {
+			if (failure)
+				*failure = "wait_depth_limit";
 			return false;
+		}
 		signal = queued_signal(wait.fence, wait.value);
-		if (!signal || !queue_reaches(waiter, signal->queue, signal->order, depth + 1))
+		if (!signal || !queue_reaches(waiter, signal->queue, signal->order, depth + 1, failure))
 			return false;
 	}
 	return true;
@@ -685,13 +800,15 @@ void Dx12QueueSignalled(ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 va
 		Dx12NotifyDestruction(fence, fence_destroyed);
 }
 
-HRESULT Dx12QueueWait(ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 value)
+HRESULT Dx12QueueWait(ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 value,
+		ID3D12CommandQueue *producer, const Dx12GraphicsCommandList *list)
 {
 	std::vector<ID3D12Fence*> done;
 	UINT64 order = 0;
 
 	Dx12QueueLock(queue);
-	if (fence && fence->GetCompletedValue() < value) {
+	const auto completed = fence ? fence->GetCompletedValue() : 0;
+	if (fence && completed < value) {
 		fence->AddRef();
 		AcquireSRWLockExclusive(&fence_lock);
 		forget_reached_waits(&done);
@@ -714,6 +831,8 @@ HRESULT Dx12QueueWait(ID3D12CommandQueue *queue, ID3D12Fence *fence, UINT64 valu
 	}
 	Dx12QueueUnlock(queue);
 
+	if (FAILED(hr))
+		DesktopDiagnostics::Record(G->frame_no, {"queue", "wait_failed", list, producer, queue, fence, value, completed});
 	for (ID3D12Fence *reached : done)
 		reached->Release();
 	return hr;
@@ -753,19 +872,23 @@ static bool describe_block(ID3D12CommandQueue *waiter, ID3D12CommandQueue *queue
 	return false;
 }
 
-bool Dx12QueueCanWait(ID3D12CommandQueue *waiter, ID3D12Fence *fence, UINT64 value, char *why, size_t why_size)
+bool Dx12QueueCanWait(ID3D12CommandQueue *waiter, ID3D12Fence *fence, UINT64 value, Dx12WaitIntent intent,
+		char *why, size_t why_size)
 {
 	std::vector<ID3D12Fence*> done;
 	const QueuedSignal *signal;
 	bool reached;
 
-	if (fence->GetCompletedValue() >= value)
+	const auto completed = fence->GetCompletedValue();
+	if (completed >= value)
 		return true;
 
 	AcquireSRWLockExclusive(&fence_lock);
 	forget_reached_waits(&done);
 	signal = queued_signal(fence, value);
-	reached = signal && queue_reaches(waiter, signal->queue, signal->order, 0);
+	const char *failure = signal ? "upstream_signal_missing" : "signal_missing";
+	auto *producer = signal ? signal->queue : nullptr;
+	reached = signal && queue_reaches(waiter, signal->queue, signal->order, 0, &failure);
 	if (!reached && why) {
 		*why = 0;
 		if (!signal)
@@ -776,6 +899,8 @@ bool Dx12QueueCanWait(ID3D12CommandQueue *waiter, ID3D12Fence *fence, UINT64 val
 	}
 	ReleaseSRWLockExclusive(&fence_lock);
 
+	if (!reached && intent == Dx12WaitIntent::Submit)
+		DesktopDiagnostics::Record(G->frame_no, {"cannot_wait", failure, nullptr, producer, waiter, fence, value, completed});
 	for (ID3D12Fence *reached_fence : done)
 		reached_fence->Release();
 	return reached;

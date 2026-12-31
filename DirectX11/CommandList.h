@@ -25,6 +25,7 @@
 #include "HackerInputLayout.h"
 #include "VideoTexture.h"
 #include "WindowInput.h"
+#include "ModAudio.h"
 
 // Used to prevent typos leading to infinite recursion (or at least overflowing
 // the real stack) due to a section running itself or a circular reference. 64
@@ -71,16 +72,14 @@ struct CommandListFrame {
 	// max_copies_per_frame when not 0: each picture frame generation
 	// presents is a frame of its own for those
 	unsigned limit_frame = 0;
+	bool replay = false, first_picture = false;
 };
 
 // How [Present] runs when the game's frame and the pictures presented for it
-// are apart (dx12/PresentPass.cpp). The boundary pass, at the end of the
-// game's frame, runs the commands that change nothing but variables, ini
-// params and references (CommandListCommand::frame_state), and whole what
-// only computes for the frame (CommandListCommand::frame_work). The
-// presentation pass, for each picture, runs everything else: of what the
-// boundary pass ran whole, only the commands that write variables again
-// (STATE_ONLY), as its work on the GPU is done for the frame.
+// are apart (dx12/PresentPass.cpp). The boundary pass runs state changes,
+// sound events independent of the picture and work that can finish in the
+// game's frame. For that work the presentation pass replays only state
+// changes (STATE_ONLY). The remaining commands run for each picture.
 enum class CommandListPass : uint8_t {
 	NORMAL,
 	BOUNDARY,
@@ -136,6 +135,7 @@ class CommandListState {
 public:
 	const class RunLinkedCommandList *binding_scope = nullptr;
 	const PixelSlotMap *pixel_slots = nullptr;
+	struct LodTextureBindings *lod_textures = nullptr;
 	unsigned resolve_srv_range(wchar_t stage, unsigned first, unsigned count) const;
 	const struct ShaderBindings *material_shader = nullptr;
 	HackerDevice *mHackerDevice;
@@ -238,9 +238,8 @@ public:
 	wchar_t bound_shader_type = L'\0';
 	unsigned bound_first_slot = 0;
 	unsigned bound_slot_count = 0;
-	// Set by the optimiser for a command whose own run() changes nothing
-	// but variables, ini params, pool slots and references between custom
-	// resources, and reads no contents of resources. The commands of
+	// Commands eligible for the frame boundary must not read GPU contents.
+	// Sound events emitted there are suppressed on replay. The commands of
 	// command lists it calls into are judged one by one.
 	bool frame_state = false;
 	// Worked out when first asked for, 0 until then: 1 for a command that
@@ -854,13 +853,7 @@ static EnumName_t<const wchar_t *, CustomColorSpace> CustomColorSpaceNames[] = {
 	{NULL, CustomColorSpace::DEFAULT} // End of list marker
 };
 
-// The bind flags are usually set automatically, but there are cases where
-// these can be used to influence driver heuristics (e.g. a buffer that
-// includes a render target or UAV bind flag may be stereoised), so we allow
-// them to be set manually as well. If specified these will *replace* the bind
-// flags 3DMigoto sets automatically - if you use these, you presumably know
-// what you are doing. This enumeration is essentially the same as
-// D3D11_BIND_FLAG, but this allows us to use parse_enum_option_string.
+// Explicit bind flags replace the flags inferred from resource use.
 enum class CustomResourceBindFlags {
 	INVALID         = 0x00000000,
 	VERTEX_BUFFER   = D3D11_BIND_VERTEX_BUFFER,
@@ -1155,7 +1148,6 @@ public:
 	}
 
 	bool AddFlags(D3D11_BIND_FLAG extra_bind_flags, D3D11_RESOURCE_MISC_FLAG extra_misc_flags, bool recursive = true);
-	void InitializeHandleInfo(void* data, size_t data_size);
 	void SetHashReference(ID3D11Resource *source, UINT origin, UINT size);
 	void SetHandleInfo(ID3D11Resource *source, size_t offset, size_t data_size, CustomResource *source_custom, UINT origin);
 	void CopyHashStateFrom(const CustomResource &src);
@@ -1589,11 +1581,8 @@ struct MemberArg
 	enum class Type {
 		None = 0,
 		Float,
-		Signed,
 		Unsigned,
 		String,
-		Hash,
-		Resource,
 		Filter,
 	};
 
@@ -1602,19 +1591,15 @@ struct MemberArg
 	MemberArg(MemberArg&&) noexcept;
 	MemberArg& operator=(MemberArg&&) noexcept;
 
-	Type type = Type::None;
 	float constant_value = 0.0f;
 	const float *variable = nullptr;
 
 	unique_ptr<CommandListExpression> expression;
 
 	std::wstring constant_string;
-	uint64_t constant_hash = 0;
-	std::unique_ptr<ResourceCopyTarget> resource;
 	std::unique_ptr<ResourceFilterTarget> filter;
 
 	float GetValue(CommandListState* state);
-	const std::wstring& GetString() const;
 };
 
 enum class IniParserResult : uint8_t {
@@ -1880,6 +1865,7 @@ public:
 	ResourceCopyTargetEvaluationMode evaluation_mode = ResourceCopyTargetEvaluationMode::RESOURCE;
 	wchar_t shader_type = L'\0';
 	unsigned slot = 0;
+	uint32_t lod_texture = 0;
 
 	CustomResourcePool* custom_resource_pool = nullptr;
 	std::unique_ptr<CommandListExpression> pool_dynamic_index_expression;
@@ -1947,11 +1933,7 @@ public:
 	void SetResource(CommandListState *state, const ResourceCopyInfo &binding,
 			const UINT *source_stride = nullptr, const ResourceCopyOperation *operation = nullptr);
 
-	void FindTextureOverrides(
-			CommandListState *state,
-			bool *resource_found,
-			TextureOverrideMatches *matches);
-	// As above, for a caller that already knows what the target holds.
+	// Match an already resolved resource without fetching the binding again.
 	// stride, offset and format as GetResource() reports them:
 	void FindTextureOverridesForResource(
 			CommandListState *state,
@@ -1960,8 +1942,6 @@ public:
 			UINT offset,
 			DXGI_FORMAT format,
 			TextureOverrideMatches *matches);
-	// The same matching, for a resource already resolved,
-	// which is how a filter index comparison gets at it without resolving again:
 	void MatchTextureOverrides(CommandListState *state, const ResourceCopyInfo &info, TextureOverrideMatches *matches);
 	float TextureFilterIndex(CommandListState *state);
 
@@ -2225,7 +2205,7 @@ public:
 	// A folded if/elif/else chain overrides it:
 	// the slot it drives is its branches', not its own.
 	virtual const ResourceCopyTarget& BatchTarget(BatchDirection direction) const;
-	virtual bool IsBatchable() const { return true; }
+	virtual bool IsBatchable() const { return !dst.lod_texture; }
 
 private:
 	// src_info by value: each destination refines its own copy of it.
@@ -2648,6 +2628,7 @@ enum class ParamOverrideType {
 	DLL_GAME_TARGETS,
 	DLL_GAME_TEXTURE_COPY,
 	RESOURCE_FILTER,
+	SOUND,
 };
 static EnumName_t<const wchar_t *, ParamOverrideType> ParamOverrideTypeNames[] = {
 	{L"rt_width", ParamOverrideType::RT_WIDTH},
@@ -2727,6 +2708,10 @@ public:
 	// For scissor rectangle:
 	unsigned scissor;
 
+	// For SOUND type:
+	ModAudio::Query sound_query;
+	ModAudio::Property sound_property;
+
 	CommandListOperand(size_t pos, wstring token=L"") :
 		CommandListToken(pos, token),
 		type(ParamOverrideType::INVALID),
@@ -2734,7 +2719,8 @@ public:
 		param_component(NULL),
 		param_idx(0),
 		var_ftarget(NULL),
-		scissor(0)
+		scissor(0),
+		sound_property(ModAudio::Property::Invalid)
 	{
 		as_operand = this;
 	}
@@ -2747,6 +2733,7 @@ public:
 	bool parse_shader(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
 	bool parse_resource_filter(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
 	bool parse_scissor(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
+	bool parse_sound(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
 	bool parse_ini_keywords(const wstring* operand, const wstring* ini_namespace, CommandListScope* scope);
 
 	float evaluate(CommandListState *state, HackerDevice *device=NULL) override;
@@ -2803,7 +2790,6 @@ public:
 	std::vector<ExpressionStep> steps;
 
 	bool parse(const wstring *expression, const wstring *ini_namespace, CommandListScope *scope);
-	static std::shared_ptr<CommandListEvaluatable> parse_unbound(const wstring &expression);
 	float evaluate(CommandListState *state, HackerDevice *device=NULL);
 	bool static_evaluate(float *ret, StaticEvaluation mode = StaticEvaluation::CONSTANT);
 	bool optimise(HackerDevice *device);
@@ -3005,6 +2991,7 @@ public:
 		uint8_t refetch_first;
 		uint8_t refetch_count;
 		bool repeated;
+		uint32_t remaining_vertex_slots = 0;
 	};
 	// Slots read by all fetches of a batch together. Also bounds the number
 	// of fetches, which run() relies on to track them in a bitmask:
@@ -3012,6 +2999,8 @@ public:
 
 	std::vector<Fetch> fetches;
 	std::vector<Check> checks;
+	uint32_t vertex_slots = 0;
+	bool checks_index = false;
 
 	CheckTextureOverrideBatch()
 	{
@@ -3065,6 +3054,11 @@ public:
 
 class StoreCommand : public CommandListCommand {
 public:
+	explicit StoreCommand(bool asynchronous);
+	~StoreCommand() override;
+	struct Readback;
+	unique_ptr<Readback> async;
+
 	ResourceCopyTarget src;
 	CommandListVariable* var = nullptr;
 	ResourceCopyTarget pool_var;
@@ -3280,10 +3274,6 @@ struct CommandListCheckedSlots {
 // invocation. Other locals can carry a value across draws and need the
 // same assignment checks as globals.
 bool CommandListOnlyChecksTextureOverrides(CommandList *command_list, CommandListCheckedSlots *slots, unsigned depth = 0);
-void RunResourceCommandList(HackerDevice *mHackerDevice,
-		HackerContext *mHackerContext,
-		CommandList *command_list, ID3D11Resource **resource,
-		bool post);
 void RunViewCommandList(HackerDevice *mHackerDevice,
 		HackerContext *mHackerContext,
 		CommandList *command_list, ID3D11View *view,
@@ -3359,15 +3349,12 @@ public:
 	bool GetVariable(CommandListVariable*& out, bool is_source, PeekMode mode = PeekMode::Token);
 	bool GetTarget(ResourceCopyTarget* out, bool is_source, PeekMode mode = PeekMode::Token, bool validate = true, bool allow_range = false);
 	bool GetFilter(ResourceFilterTarget* out, bool is_source, PeekMode mode = PeekMode::Token, bool validate = true);
-	bool GetFloat(float* out);
-	bool GetHash(uint64_t* out);
 	bool GetExpression(unique_ptr<CommandListExpression>* out);
 
 	bool ConsumeSeparator(SeparatorMode separator_mode);
 	bool Finished();
 
 	const wstring& Error() const { return m_error; }
-	size_t ErrorPosition() const { return m_error_pos; }
 	bool Fail() const;
 
 private:

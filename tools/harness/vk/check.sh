@@ -947,6 +947,10 @@ run_lod() (
 	result=$(./harness.exe --lod-compact --lod-shifted --frames 64)
 	echo "$result" | grep -q '^middle: 0 191 64 0' || { echo "LOD slot selection failed: $result"; exit 1; }
 	echo 'LOD vertex slot selection: OK'
+	# From here on the first frames count, which are over before the bridge has
+	# its D3D12 device
+	sed -i 's/^;\{0,1\}vk_backend *=.*/vk_backend = native/' d3dx.ini
+	grep -q '^vk_backend = native' d3dx.ini || { echo 'd3dx.ini has no vk_backend'; exit 1; }
 	python "$here/../common/make_lod.py" . vk chain
 	for mesh in shared compact; do
 		local args=(--lod-chain)

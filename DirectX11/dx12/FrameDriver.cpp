@@ -589,6 +589,10 @@ static void run_present_list_for_frame()
 	frame_wheel = presenting->window.take_wheel();
 	variable_write_log = &frame_writes;
 	pool_undo_log = &frame_pools;
+	// What ran whole here is told by its number from what the frames before ran,
+	// for the picture that comes later (repeat_present_list)
+	if (picture_pending)
+		CommandListBoundaryPassBegins();
 	command_list_trace_run = "[Present] at a present, with no frame boundary known";
 	RunPresentCommandList(dx12_shim->hacker_device, dx12_shim->hacker_context, presenting->window, frame_wheel, nullptr, pending_pass);
 	command_list_trace_run = NULL;
